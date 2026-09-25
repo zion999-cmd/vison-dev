@@ -264,6 +264,37 @@
 
 ## OPEN-CONFIRMED
 
+### BI-21 残留：belief 落在界外时 step() 的收敛依赖串口应答
+- **确认方式**：代码路径 + 受控复现（非实机）。审查（2026-09-26）发现，`step()` 的到达判据用**未夹紧的** belief 计算
+  `remaining = goal − self._ptz.pan`，因此只有当 belief 自身也落在界内时，goal 才会被清除。复现代码见下。
+- **受控复现（两个 double，各跑 60 帧）**：
+
+  | 场景 | 命令数 | goal 是否清除 |
+  |---|---|---|
+  | belief=200（界外），**回读正常**（belief 被回读更新） | **1** | **是** |
+  | belief=200（界外），**串口永久无应答**（belief 冻结） | 60 | 否 |
+
+  即：**只要回读到达，这个环自己就断了** —— 发出的命令被夹到 165，回读回 165，belief 变成 165，`remaining` 归零，goal 清除。
+  审查提出的场景（belief 停在 200）默认了 belief 冻结；而 `ServoPTZ` 的契约是"回读即命令"，这一点不成立。
+- **真正会残留的条件（两个契约违反同时成立）**：belief 被置到界外 **且** 串口此后永久无应答。
+  前者在生产中不可达：`_pan/_tilt` 初值为 90/95，此后只被"已被 `pan_to` 夹过的命令"的回读赋值；
+  后者一旦发生，`_command` 每次超时 5s 并打 warning —— 是每 5s 一条 + 报错，不是帧率级空转。
+- **未修原因**：本批次限定只修"不可达 goal / 控制边界"这一条；此残留需要的前提条件与审计确立的硬件契约矛盾，属独立前提。
+  若要彻底闭合，最小改法是计算 `remaining` 前先把 belief 夹进能力边界（1 行），或"命令被迫夹紧即视为 goal 不可达并清除"。
+- **状态**：**OPEN-CONFIRMED（不可达残留，已复现边界，未修）**
+
+### BI-21 残留：调用方无法区分"已受理"与"已下令"
+- **确认方式**：代码审查。`explore()` 的返回值语义是"轴空闲、请求被受理"，**不是**"会发出命令"（`ptz_motion.py` 的 docstring 已写明）。
+  但两个调用方按旧语义使用它：
+  1. `runtime/interest/revisit.py` 的 `_track_target`：在调用 `_motion.track` **之前**就推进 `_last_track`、`_last_track_move`、
+     调用 `_attn_hit()`、并打出 `Framing face: … pan+15`。停在限位时命令为 0，于是**硬件日志里会出现 framing 决策与 track hit 计数，
+     却没有对应的运动**。唯一能区分的是 `PtzMotion.bounded_goals`。（注：修复前更糟 —— 那时还会额外把 `servo_ptz.moving` 抬起。）
+  2. `runtime/interest/revisit.py` 的 `_turn`：朝已到达的限位转向时 `explore` 返回 True 但无命令，而 `_turn` 已推进 `_last_move`，
+     于是下一次 explore 被推迟 20s。
+- **影响**：有界且可自愈（`_SWEEP_SEQUENCE` 双向轮转、`_best_anchor_interest *= 0.3`），**不构成死锁**；但会稀释"运动计数"这类遥测的可信度。
+- **未修原因**：两条都属于 tracking/explore 的**节奏语义**，本批次明确排除（"不改变 tracking/Commitment 语义"）。
+- **状态**：**OPEN-CONFIRMED（有界、非死锁、未修）**
+
 ### multi-person framing 没有稳定的 target identity（逐帧 argmax）
 - **HARDWARE OBSERVED**（`runtime_20260925_090432.log`，t=476–478）：pan 轨迹 `86→74→86→71→83→88→93→94` —— **两秒内四次反向、幅度 ±12–15°、约 2Hz**。同一秒内取到的 `dx` 在 **+0.38 与 −0.27** 之间翻转（差 0.65 画幅 = 36°，一个人不可能在 0.5s 内如此移动），且 `faces` 恰在此刻 1↔2 闪烁 → **必然是两张脸之间在切换**。
 - **根因**：`_acquire_track_target` 每帧独立地取 `max(faces, key=confidence)`（或落在 person 框内的那张），**没有记忆、没有迟滞、没有身份绑定**。两张置信度相近的脸 → 逐帧翻转 → framing 每帧要求相反方向 → Motion Layer 忠实地每帧执行一条（BI-17 把执行节奏提到观测率之后，把这变成了 2Hz 的可见摇动）。
