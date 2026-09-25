@@ -7,8 +7,29 @@ Arduino firmware accepts:
   m0        — Center both axes
   h         — Help
 
-Speed: smoothMove ~8ms/degree.
+Speed: smoothMove ~8ms/degree (firmware-side behaviour, inferred from response
+timing — the sketch itself is not in this repository).
+
 Arduino resets on serial connect (Duemilanove auto-reset), need 2s settle.
+
+── There is no external position feedback ──
+
+An SG90 is a 3-wire analogue servo (power, ground, PWM) whose position loop
+closes *inside* the servo, across its own potentiometer. That potentiometer is
+not wired to the MCU, so no measurement of where the camera actually points can
+reach this process — not from the firmware, not from the servo.
+
+The angle the firmware returns (`Pan → N`) is therefore a **logical pose**: the
+angle the camera was commanded to, or the firmware's own notion of it after its
+timed ramp. It is never a measurement. Treat it as "where we believe we are",
+and never as ground truth. The distinction has teeth: when the servo is against
+a mechanical stop, or when its potentiometer has worn, the real pose diverges
+from this value and nothing here can tell.
+
+Consumers must bound what they ask for to the travel below (`PAN_MIN`…
+`PAN_MAX`, `TILT_MIN`…`TILT_MAX`): this class clamps only at the final command,
+so a goal outside the travel could never be reached and could never be seen to
+be unreachable. `PtzMotion` is where that bounding belongs.
 """
 
 import logging
@@ -147,24 +168,31 @@ class ServoPTZ:
             self._moving = True
             try:
                 if cmd == "pan":
-                    actual = self._command(f"p{value}\n", 'Pan')
-                    if actual is not None:
+                    reported = self._command(f"p{value}\n", 'Pan')
+                    if reported is not None:
                         with self._lock:
-                            self._pan = actual
+                            self._pan = reported
                 elif cmd == "tilt":
-                    actual = self._command(f"t{value}\n", 'Tilt')
-                    if actual is not None:
+                    reported = self._command(f"t{value}\n", 'Tilt')
+                    if reported is not None:
                         with self._lock:
-                            self._tilt = actual
+                            self._tilt = reported
             except Exception as e:
                 logger.error("ServoPTZ: command failed: %s", e)
             self._moving = False
 
     def _command(self, data: str, expected_prefix: str) -> Optional[int]:
-        """Send command, read Arduino response to get actual position.
+        """Send a command and read back the angle the firmware reports.
 
-        Arduino responds e.g. 'Pan → 120\r\n' after smoothMove completes.
-        Read this to get ground-truth position instead of guessing.
+        Arduino responds e.g. 'Pan → 120\r\n' after smoothMove completes. The
+        value is the firmware's **commanded/logical pose**, not a measurement:
+        the servo has no feedback channel (see the module docstring). Reading it
+        is still better than assuming the command took effect — it is the only
+        account of where the camera might be — but it cannot disagree with the
+        command except by being absent, and absence means the belief is stale.
+
+        Returns None when no response arrives in time, in which case the caller
+        must not update its position belief.
         """
         with self._lock:
             if not self._serial or not self._serial.is_open:

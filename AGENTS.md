@@ -77,6 +77,20 @@ CANDIDATE (5 sightings to promote) → ACTIVE → LOST (30 misses) → FORGOTTEN
 - Arduino auto-resets on serial connect (Duemilanove), needs ~2s settle
 - `runtime/perception/servo_ptz.py` — serial worker thread with response parsing
 - `runtime/interest/revisit.py` — main PTZ decision controller (sweep → stay → explore → track)
+- **No external physical position feedback.** An SG90 closes its position loop
+  inside the servo, across its own potentiometer, which is not wired to the MCU.
+  The angle the firmware returns (`Pan → N`) is a **logical pose** — the
+  commanded/reported pose, never a measurement. When the servo is against a stop,
+  or its potentiometer has worn, the real pose diverges and nothing here can tell.
+- **Goals are bounded to the travel before the slew.** The clamp above is the
+  final command boundary only, and because the reported pose is logical, a goal
+  outside the travel could never be satisfied: the step was clamped, the reported
+  pose stayed at the bound, and the error never shrank. Left unbounded that
+  produced a permanent stream of identical boundary commands (hardware,
+  2026-09-25 07:57: 62 × `Pan → 165` and 62 × `Pan → 10` in one minute, every
+  one a no-op believed to have moved the camera). `PtzMotion` now truncates each
+  accepted goal to `PAN_MIN`…`PAN_MAX` / `TILT_MIN`…`TILT_MAX` before rate
+  limiting, so an axis at its bound is asked for nothing at all.
 
 ### PTZ Tracking (gentle framing in revisit.py)
 
@@ -132,7 +146,11 @@ count follows the lens), each following **move → settle → observe → record
 
 - A viewpoint is covered by an *observation*, never by a command, and never by
   recognition: a valid image counts even when YOLO, YuNet and the VLM have
-  nothing to say about it.
+  nothing to say about it. But note what the observation is attributed to:
+  "arrived at pose" is judged against the PTZ's **logical pose** (the angle it
+  was commanded), because there is no physical position feedback. A covered
+  viewpoint therefore means "this pose was commanded and yielded a fresh frame",
+  which is weaker than "the camera was measured to be pointing there".
 - Each covered viewpoint records a `ViewSignature` (a coarse mean-HSV grid)
   into the anchor at that pose via `AnchorManager.record_visual`, so the
   baseline outlives startup and keeps accumulating from normal observation.

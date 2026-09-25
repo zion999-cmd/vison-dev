@@ -16,6 +16,8 @@ What it does:
   - ownership: TRACK > EXPLORE, with WEAR_PROTECT able to preempt either.
     While tracking holds the axes, exploration requests are dropped so it
     cannot steal an axis mid-follow.
+  - a goal is bounded to the axis's capability travel before anything else
+    happens (see below).
   - large setpoints are walked in steps of at most MAX_STEP_DEG, at most one
     per step() call, so a 60° sweep is a sequence of short moves instead of
     one bang-bang command.
@@ -26,10 +28,35 @@ What it does:
 It does NOT filter or predict the target: the setpoint it is given is the
 setpoint it drives. Filtering, prediction and gain changes are out of scope
 for this phase.
+
+── Capability bounds ──
+
+Every accepted goal is clamped to the axis's configured travel here, before the
+slew, so the order is
+
+    requested goal → bounded goal → rate limiting → ServoPTZ command
+
+rather than "unbounded goal → slew → the servo driver clamps it behind our
+back". That ordering matters because the reported pose is *logical*: an SG90 has
+no position feedback, so the angle the driver reports back is the angle it was
+commanded, never a measurement of where the camera actually points. A goal
+outside the travel can therefore never be satisfied — the emitted step is
+clamped to the bound, the reported pose stays at the bound, and the remaining
+error never shrinks. Clamped at the bottom only, that produced a permanent
+stream of identical boundary commands: on hardware, `runtime_20260925_074320.log`
+at 07:57 shows 62 identical `Pan → 165` commands in one minute (and 62 at
+`Pan → 10`), every one a no-op the runtime believed had moved the camera.
+
+Bounding the goal removes the whole class of failure: at the bound the remaining
+error is zero, so nothing is emitted and the goal is cleared. This changes no
+limit value — it only stops this layer from pursuing values the layer below
+cannot represent.
 """
 
 import logging
-from typing import Optional
+from typing import Optional, Tuple
+
+from runtime.perception.servo_ptz import PAN_MAX, PAN_MIN, TILT_MAX, TILT_MIN
 
 logger = logging.getLogger("L1.PtzMotion")
 
@@ -49,10 +76,17 @@ class PtzMotion:
     """Arbitrates pan/tilt movement and rate-limits large setpoints."""
 
     def __init__(self, servo_ptz, max_step: int = MAX_STEP_DEG,
-                 track_hold: float = TRACK_HOLD_SEC):
+                 track_hold: float = TRACK_HOLD_SEC,
+                 pan_limits: Tuple[int, int] = (PAN_MIN, PAN_MAX),
+                 tilt_limits: Tuple[int, int] = (TILT_MIN, TILT_MAX)):
         self._ptz = servo_ptz
         self._max_step = max_step
         self._track_hold = track_hold
+        # The travel each axis can actually be driven to. Defaults are the
+        # servo driver's own bounds; injected here so the contract is testable
+        # without touching the real limits.
+        self._pan_limits = pan_limits
+        self._tilt_limits = tilt_limits
         # Tracking owns both axes until this timestamp.
         self._track_until = 0.0
         # Latest requested setpoint per axis; None means "nothing pending".
@@ -63,6 +97,29 @@ class PtzMotion:
         # Diagnostics for the hardware smoke test.
         self.blocked_explore = 0
         self.blocked_track = 0
+        # How often a request asked for something outside the axis's travel.
+        self.bounded_goals = 0
+
+    # ── Capability bounds ──
+
+    @staticmethod
+    def _clamp(value, limits: Tuple[int, int]) -> int:
+        low, high = limits
+        return max(low, min(high, int(value)))
+
+    def _bounded(self, value, limits: Tuple[int, int], axis: str) -> int:
+        """The requested goal, truncated to what the axis can actually reach.
+
+        Counted rather than silent: a caller asking for something outside the
+        travel is worth seeing in a hardware run, and it is the only way to tell
+        "the target is out of reach" from "the camera has nothing to do".
+        """
+        bounded = self._clamp(value, limits)
+        if bounded != int(value):
+            self.bounded_goals += 1
+            logger.debug("PtzMotion: %s goal truncated %d → %d (travel %d..%d)",
+                         axis, int(value), bounded, limits[0], limits[1])
+        return bounded
 
     # ── Ownership ──
 
@@ -89,9 +146,9 @@ class PtzMotion:
         """
         self._survey_active = True
         if pan is not None:
-            self._goal_pan = int(pan)
+            self._goal_pan = self._bounded(pan, self._pan_limits, "pan")
         if tilt is not None:
-            self._goal_tilt = int(tilt)
+            self._goal_tilt = self._bounded(tilt, self._tilt_limits, "tilt")
 
     def end_survey(self) -> None:
         """Hand movement ownership back to normal runtime behavior.
@@ -126,15 +183,18 @@ class PtzMotion:
             return
         self._track_until = now + self._track_hold
         if pan is not None:
-            self._goal_pan = int(pan)
+            self._goal_pan = self._bounded(pan, self._pan_limits, "pan")
         if tilt is not None:
-            self._goal_tilt = int(tilt)
+            self._goal_tilt = self._bounded(tilt, self._tilt_limits, "tilt")
 
     def explore(self, now: float, pan: Optional[int] = None,
                 tilt: Optional[int] = None) -> bool:
         """Exploration request. Dropped on both axes while tracking holds them.
 
-        Returns True when the request was accepted.
+        Returns True when the request was accepted — accepted means the axes
+        were free, not that a command will follow. A turn that asks to go
+        further into a bound it has already reached is accepted and then
+        produces nothing, because there is nowhere to go.
         """
         if self._survey_active or self.tracking_active(now):
             self.blocked_explore += 1
@@ -142,9 +202,9 @@ class PtzMotion:
                          self._survey_active, self.tracking_active(now), pan, tilt)
             return False
         if pan is not None:
-            self._goal_pan = int(pan)
+            self._goal_pan = self._bounded(pan, self._pan_limits, "pan")
         if tilt is not None:
-            self._goal_tilt = int(tilt)
+            self._goal_tilt = self._bounded(tilt, self._tilt_limits, "tilt")
         return True
 
     def explore_pan_by(self, delta: int, now: float) -> bool:
@@ -157,7 +217,7 @@ class PtzMotion:
         Always accepted — it protects the servo and fires at most once per
         90s, so it cannot fight tracking for long.
         """
-        self._goal_tilt = int(tilt)
+        self._goal_tilt = self._bounded(tilt, self._tilt_limits, "tilt")
 
     # ── Emission ──
 
@@ -168,6 +228,10 @@ class PtzMotion:
         """Emit one rate-limited step per axis toward the pending goals.
 
         Call once per frame. Returns True when a command was issued.
+
+        Goals are already inside the axis's travel here (see `_bounded`), so a
+        step toward one can only land inside it too; the clamps below just make
+        that an explicit invariant rather than an argument.
         """
         if not self.pending():
             return False
@@ -181,7 +245,7 @@ class PtzMotion:
             remaining = self._goal_pan - pan_now
             if remaining:
                 step = max(-self._max_step, min(self._max_step, remaining))
-                self._ptz.pan_to(pan_now + step)
+                self._ptz.pan_to(self._clamp(pan_now + step, self._pan_limits))
                 emitted = True
             if abs(remaining) <= self._max_step:
                 self._goal_pan = None
@@ -190,7 +254,7 @@ class PtzMotion:
             remaining = self._goal_tilt - tilt_now
             if remaining:
                 step = max(-self._max_step, min(self._max_step, remaining))
-                self._ptz.tilt_to(tilt_now + step)
+                self._ptz.tilt_to(self._clamp(tilt_now + step, self._tilt_limits))
                 emitted = True
             if abs(remaining) <= self._max_step:
                 self._goal_tilt = None
