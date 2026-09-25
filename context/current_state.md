@@ -44,9 +44,9 @@ challenger / SWITCH / RELEASE / Gentle Framing 全部未动），替换掉的只
 
 | 项 | 值 |
 |----|-----|
-| Code regression | **379 passed, 0 failed**（`conda run -n vision-dev python -m pytest -q`） |
+| Code regression | **402 passed, 0 failed**（`conda run -n vision-dev python -m pytest -q`） |
 | Hardware baseline | **PARTIAL**：观测有效性部分仍需复验（Test B 未覆盖 / BI-10、BI-11 已修待复验）；**PTZ 部分 PASSED**（2026-09-24 14:03 实机 A/B 对照，见 BI-14） |
-| 分支 | `fix/frame-diff-and-dead-code`（未 merge、未 push） |
+| 分支 | `fix/frame-diff-and-dead-code`（已推送，upstream = `origin/fix/frame-diff-and-dead-code`；`master` 仍为 `c1fe056`，未 merge） |
 
 已发现问题的完整登记（FIXED / OPEN-CONFIRMED / VERIFY / DEFERRED）见 [known_issues.md](known_issues.md)。
 
@@ -65,7 +65,7 @@ challenger / SWITCH / RELEASE / Gentle Framing 全部未动），替换掉的只
 - [x] 仓库安全重建：config.py 移出 git（密钥），新增 config.example.py，远端为干净单 commit 历史
 - [x] L6 文字 LLM 迁移到 Hermes 默认 provider（volcengine-plan / ark-code-latest，key 只走环境变量）；删除不可用的 DashScope VLM 后端
 - [x] P0008.2 Visual Environment Bootstrap：显式启动生命周期 + 确定性视点覆盖 + 视觉基线（`runtime/environment/`）—— 代码与测试完成，**待实机验证**
-- [x] PTZ：跟踪节奏与 8s revisit gate 解耦（BI-12）、PTZ Motion Layer 单写入者 + 仲裁 + 限速（BI-13）、Gentle Framing keep-in-frame（BI-14）、三旋钮解耦 start/aim/gain（BI-16）、anchor 判断不再销毁 person commitment（BI-15）、1.5s decision 节奏与 active-follow motion update 解耦（BI-17，追赶上限由 10°/s 解除）、不再用自己动作之前的画面做修正 + face 参考点一致性（BI-19）、active commitment 不再让 decision body 以帧率运行（BI-20）—— 均实机验证
+- [x] PTZ：跟踪节奏与 8s revisit gate 解耦（BI-12）、PTZ Motion Layer 单写入者 + 仲裁 + 限速（BI-13）、Gentle Framing keep-in-frame（BI-14）、三旋钮解耦 start/aim/gain（BI-16）、anchor 判断不再销毁 person commitment（BI-15）、1.5s decision 节奏与 active-follow motion update 解耦（BI-17，追赶上限由 10°/s 解除）、不再用自己动作之前的画面做修正 + face 参考点一致性（BI-19）、active commitment 不再让 decision body 以帧率运行（BI-20）、运动 goal 按能力边界截断（BI-21，消除到达限位后逐帧重发 no-op 命令 —— **测试与变异验证完成，实机复验待做**）—— 除 BI-21 外均实机验证
 
 ## 进行中
 

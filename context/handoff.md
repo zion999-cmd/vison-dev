@@ -1,7 +1,12 @@
-# Handoff: 2026-09-25 — P0008.1 实验基线冻结
+# Handoff: 2026-09-25 — P0008.1 实验基线冻结（2026-09-26 追加）
 
 > 上一份 handoff（2026-08-16，P0008.1 实现期）已被本文件取代；其内容在 git 历史中可查。
 > 完整问题登记见 [known_issues.md](known_issues.md)，当前状态见 [current_state.md](current_state.md)。
+>
+> **2026-09-26 追加**：P0008.1 冻结之后又落地了两批工作 —— P0008.2（启动期视觉环境
+> bootstrap）与 BI-21（运动 goal 按能力边界截断）。下面「恢复点」表已更新为当前值；
+> 「冻结」二字仍只适用于 P0008.1 的行为契约（Commitment / target identity / challenger /
+> SWITCH / RELEASE / Gentle Framing / Motion Layer 速率），那部分未被动过。
 
 ## 一句话
 
@@ -11,12 +16,12 @@
 
 | 项 | 值 |
 |----|-----|
-| 分支 | `fix/frame-diff-and-dead-code` |
-| HEAD | `a4f20ff`（decision cadence 修复）|
+| 分支 | `fix/frame-diff-and-dead-code`（已推送） |
+| HEAD | 见 `git log -1`；P0008.1 冻结点为 `a4f20ff`，其后 `29e477b`（P0008.2），再后为 BI-21 |
 | 上一提交 | `cf7c36a`（BI-19）、`8f4e49d`（BI-18 崩溃修复）|
-| 全套测试 | **347 passed, 0 failed**（`conda run -n vision-dev python -m pytest -q`）|
-| 相对 master | 领先 18 个 commit，落后 0；`master` = `origin/master` = `c1fe056` |
-| 本分支 upstream | **无** —— 尚未推到远端；推送目标需先确定，不要凭猜设置 upstream |
+| 全套测试 | **402 passed, 0 failed**（`conda run -n vision-dev python -m pytest -q`）|
+| 相对 master | `master` = `origin/master` = `c1fe056`，未 merge |
+| 本分支 upstream | `origin/fix/frame-diff-and-dead-code`（2026-09-26 起存在） |
 
 ## 环境
 
@@ -42,7 +47,9 @@
 - **commitment 饱和使 SWITCH 不可达**：score 1.00 vs 阈值 1.15。
 - **RELEASE / reacquire 链从未被实机触发**（最长无目标间隙 2s）。
 - **Arduino / PTZ degraded mode**（无硬件时 `moving` 永久为 True）。
-- **Startup Lifecycle 未实现**：现在的启动是隐式的 60s `startup_phase` + 定时 sweep，没有独立的初始化阶段，也没有"建立房间视觉基线"这一步。
+- ~~**Startup Lifecycle 未实现**~~ → **已由 P0008.2 取代**（显式 `INITIALIZING → SURVEYING → READY`）。
+- **P0008.2 的"到达视点"是逻辑位姿判定**：`_at_pose` 比对的是固件回读角度，而**不存在任何外部物理位置反馈**（见 ledger 的"物理反馈契约"节）。因此覆盖只能声明"该位姿被命令过且取得新鲜画面"，不能声明"相机被测量到确实指向该位姿"。这是硬件限制，不是可修缺陷。
+- **BI-21 仅完成测试与变异验证，实机复验未做**。
 - 其余 OPEN-CONFIRMED / VERIFY / DEFERRED 条目见 ledger。
 
 ## 下一阶段方向（用户已定）

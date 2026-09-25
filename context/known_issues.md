@@ -18,13 +18,34 @@
 
 | 项 | 值 |
 |----|-----|
-| Code regression | **379 passed**, 0 failed（`conda run -n vision-dev python -m pytest -q`） |
+| Code regression | **402 passed**, 0 failed（`conda run -n vision-dev python -m pytest -q`）—— P0008.2 后为 384，本批 +18（`tests/test_ptz_goal_bounds.py`） |
 | Hardware baseline | **PARTIAL**：2026-09-24 07:15 那次 Test A 通过 / Test B **未覆盖** / Test C 暴露 BI-10、BI-11（两条已修，待复验）；**PTZ 部分 PASSED** —— 2026-09-24 14:03 实机 A/B 对照，见 BI-14 |
 | 实机运行 | 5 次：07:15:32（13m14s，3873 帧）、14:03:34 / 14:11:47（各 ~7m，A/B 对照）、15:52:58（7m26s，走动 A/B，**判定 INVALID**）、17:28:25（5m43s，BI-15 验证） |
-| 分支 | `fix/frame-diff-and-dead-code` @ `a4f20ff`（**无 upstream**；未 merge 到 master） |
+| 分支 | `fix/frame-diff-and-dead-code`（已推送，upstream = `origin/fix/frame-diff-and-dead-code`；`master` 仍为 `c1fe056`，未 merge） |
+| 冻结 | P0008.1 基线冻结点 `a4f20ff`；其后 `29e477b`（P0008.2），本批为 BI-21 |
 | 已提交前序 | `73f8ac4` `21d7d47` `ad77f22` `7e7a5ff` `f4d8879` `92a99bb` `0e061e9` `feec2bc` `94dd360` `557ec9f` `c9593a8` |
 
 ---
+
+## 物理反馈契约（永久限制，非缺陷）
+
+> 这一条不是可修缺陷，是硬件事实。任何"相机确实转到了哪里"的结论都必须先读这一条。
+
+- **结论**：**不存在任何外部物理位置反馈** —— 审计分类 **3（no physical position feedback exists）**。
+- **硬件**：SG90 是三线模拟舵机（V+ / GND / PWM），位置闭环在舵机内部、走自己的电位器；**该电位器没有接到 MCU**，所以"相机实际指向哪里"这个测量值无法到达本进程 —— 既不能来自固件，也不能来自舵机。
+- **证据**：
+  1. 型号与接线如 CLAUDE.md/AGENTS.md 的 PTZ Control 段（3 线，无反馈线）；
+  2. `runtime/perception/camera_state.py:37` 明写 "Pan/tilt are dead-reckoned from PTZ commands (**no position sensor**)"；
+  3. 仓库与**全部 git 历史中没有固件源码**（无 `.ino` / firmware 文件；`scripts/` 下的 PTZ 工具全部面向另一台 EZVIZ 云台），因此第 4 个问题"该值从何而来"**无法从仓库证据闭合**；
+  4. 全量日志中约 3 万条 `Pan/Tilt → N` 回读，**没有一条与命令值不一致**。独立测量不可能如此一致；而真正会漂移的机制（电位器磨损 → 位置漂移）恰恰是 CLAUDE.md 记录过的失效模式 —— 那种漂移在回读里完全不可见。
+- **语义**：固件回读的角度是**命令位姿 / 逻辑位姿**（`commanded pose` / `reported pose`），**不是** `ground truth`，也不是 `measured physical position`。
+  - `ServoPTZ._pan/_tilt` = 逻辑位姿（运行时对"我们在哪"的信念）。
+  - `servo_ptz.moving` = "有命令在途/在队列"，**不是**"舵机在转"；一条指向当前角度的 no-op 命令同样会把它抬起。
+- **对 P0008.2 的含义**：覆盖只能声明"该位姿**被命令过**且取得了一帧新鲜画面"，**不能**声明"相机**被测量到**确实指向该位姿"。`EnvironmentBootstrap._at_pose` 比对的就是这个逻辑位姿，因此它是自洽性检查，不是到达检查。
+- **不可在软件内消除**：没有可读的传感器。要把它变成真值只能加硬件（编码器 / 外部视觉测量），明确不在本批次范围。
+
+---
+
 
 ## FIXED
 
@@ -204,6 +225,36 @@
 - **证据（测试）**：`tests/test_ptz_gentle_framing.py` 重写为新契约（17 例），含三个旋钮相互独立的用例（改 start 不改变同 offset 的修正量；gain 线性缩放修正量；修正永不过冲 aim 点）。
 - **证据（实机，`runtime_20260924_172825.log`）**：|dx| 达 0.43–0.48 的走动期间相机给出 34 条 framing 命令（17 + 35 两个活跃窗口，含 ±15°/±8° clamp 命令）；|dx| 中位数 0.02 的静止段**零命令**。**注意：原本设计的"新旧参数同场 A/B"（`/tmp/ptz_walk_walk1.jsonl`）已判定 INVALID** —— 两段 session 状态不同（含 16s 无 session 窗口与一次 explore 转向），且新参数在 phase A 内**从未被触发**（chosen |dx| 超阈值 0 帧），旧参数仅触发 1 次。因此本条不声称 A/B 结论，只声称几何修正 + 上述实机跟随行为。
 - **状态**：**FIXED（代码 + 实机验证）**
+
+### BI-21 — 运动 goal 未按能力边界截断：到达限位后逐帧重发同一条 no-op 命令
+- **HARDWARE OBSERVED**（`logs/runtime_20260925_074320.log`，2026-09-25 07:57，**同一分钟内**）：
+  相机已停在限位上，控制层却继续向同方向请求，逐帧发出完全相同的命令并逐条重新抬起 `moving`/ego-motion ——
+  **`Tilt → 95` 162 条、`Pan → 165` 62 条、`Pan → 10` 62 条**（07:58 又 26 条 `Pan → 10`），共 **286 条**边界 no-op。
+  逐帧 5 帧/s，与 5FPS 观测率吻合。典型日志：`07:57:22 Framing face: dx=0.47 dy=-0.46 → pan-15 tilt-8 (pan=10 tilt=114)` 之后 `PTZ pan: 10 (from 'Pan → 10')` 连续出现。每一条都是"运行时以为动了、实际什么都没动"的命令。
+- **根因**：夹紧只发生在**最底层**。`ServoPTZ.pan_to/tilt_to` 把命令夹到 10..165 / 95..170，而
+  1. **goal 本身无上界**（`PtzMotion._goal_pan/_goal_tilt` 直接取 `revisit` 算出的 `servo.pan + delta`）；
+  2. goal 的到达判据 `remaining = goal − 报回角度`、清除条件 `|remaining| <= MAX_STEP_DEG` 用的正是**同一个回读角度**；
+  3. 而回读角度是**逻辑位姿**（见上节"物理反馈契约"），不是测量值。
+  ⇒ 命令被夹到限位 → 回读限位 → `remaining` 永不缩小 → goal 永不清除 → 每帧再发一条。`explore_pan_by` 的 ±30..60° 转向在限位处同理（那条路径的 goal 更是永久存留，只能被后续请求覆盖）。
+- **修复**：`PtzMotion` 在**接受 goal 时**先按轴的能力边界截断，顺序变为
+  *请求 goal → 能力边界内的 goal → 速率限制 → ServoPTZ 命令*，而非 *无界 goal → 速率限制 → 底层偷偷夹*。
+  截断逐点覆盖全部四个入口（`survey` / `track` / `explore` / `wear_protect`）；`step()` 出栈前再夹一次，使
+  "交给 ServoPTZ 的值它不会再改"成为显式不变量（在 belief 落在界外的病态情形下该夹紧只会更快收敛，不会造成停滞）。
+  **限位数值、slew、仲裁语义、追踪/Commitment 语义、视点布局、READY 语义全部未改。**
+  新增遥测计数 `PtzMotion.bounded_goals`（截断次数），使"目标够不到"与"相机无事可做"在实机日志中可区分。
+- **证据（测试，`tests/test_ptz_goal_bounds.py`，18 例）**：goal 低于 PAN_MIN / 高于 PAN_MAX / 低于 TILT_MIN / 高于 TILT_MAX 分别**停在对应边界且收敛**；远超边界（900°+）的 goal 按 `MAX_STEP_DEG` 步进，步数=**边界步数**而非请求距离（`[110,130,150,165]`）；到达边界后重复 `step()` **不再发出任何命令**；逐帧重复外向请求（60 帧）**0 命令**；界内方向回程仍完整生效（`[145,125,105,100]`）；in-range 行为逐条不变（含 latest-setpoint-wins 与 TRACK>EXPLORE 仲裁）；survey 的 goal 同样受限且不释放 survey 的占用；**从日志复刻的真实路径**（`_drive_framing`，走真实 revisit/commitment 流程开 session）在 PAN_MAX 处 `pan_to` 调用数 **0**，同一目标在 pan=90 处则 **>0**（防 vacuous 的对照例）。
+- **变异验证**：把 `_bounded` 改为恒等（即恢复旧行为）→ 18 例中 **13 例失败**（含上述真实路径例）。
+- **日志重放（量化）**：把 07:57 那一分钟**实际记录的 188 条 framing 请求**逐条重放进 Motion Layer，新旧对比：
+
+  | | 发出的命令 | 其中 no-op（请求的角度=当前角度） |
+  |---|---|---|
+  | 修复前 | **344** | **275** |
+  | 修复后 | **69** | **0** |
+
+  即该分钟内 80% 的命令是空转；修复后归零，且仍有 69 条是真正落在界内的有效修正（行为未被压制）。
+  另：同场景 60 帧 @5FPS 停在 PAN_MAX，修复前 60 条命令，修复后 0 条。
+- **提交**：`180ca5a`
+- **状态**：**FIXED（代码 + 回归测试 + 变异验证）** —— **实机复验待做**（本次未跑硬件，未做任何限位探测）。
 
 ---
 
