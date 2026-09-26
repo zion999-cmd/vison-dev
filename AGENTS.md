@@ -139,10 +139,25 @@ Startup is an explicit lifecycle, not a timer:
 
     INITIALIZING → SURVEYING → READY
 
-`EnvironmentBootstrap` surveys a deterministic set of viewpoints derived from
-the PTZ's real travel limits and the camera's field of view
+`EnvironmentBootstrap` consumes a **capability contract** from the actuation
+layer and surveys a deterministic set of viewpoints across the **logical
+workspace** it reports, spaced by the camera's field of view
 (`bootstrap_viewpoints` — centres at most `fov × (1 − overlap)` apart, so the
 count follows the lens), each following **move → settle → observe → record**.
+
+    Physical / Actuation Init
+              ↓  capability contract (logical workspace, availability, live pose)
+    Visual Environment Bootstrap
+              ↓  viewpoint generation
+
+The contract is `PtzCapability` (`runtime/perception/ptz_capability.py`),
+produced by the servo driver's `capability()`. The bootstrap does not import the
+driver, its constants, or its instance state — those encode *why* a range is
+configured the way it is, which is the actuation layer's business. What it needs
+arrives through the contract: the workspace to lay viewpoints across, whether
+movement is available at all, and the current pose to judge arrival against.
+That workspace is **configured and logical, not measured travel**, and so is the
+pose — see the feedback note in the PTZ Control section above.
 
 - A viewpoint is covered by an *observation*, never by a command, and never by
   recognition: a valid image counts even when YOLO, YuNet and the VLM have
@@ -247,6 +262,8 @@ data/
 runtime/
   main.py              — PerceptionRuntime: init + main loop + all wiring
   perception/          — L1-L2: capture, face/object/VAD detection, servo PTZ
+                         (incl. ptz_capability: the actuation-layer contract the
+                          visual bootstrap consumes)
   scene/               — L3: state machine with debounce
   attention/           — L4: scoring + decay + weight evolution
   intention/           — intention inference (8 types)

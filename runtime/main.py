@@ -45,6 +45,7 @@ from config import (
 # ── L1 ──
 from runtime.perception.capture import CameraCapture
 from runtime.perception.camera_state import get_camera_state
+from runtime.perception.ptz_capability import PtzCapability
 from runtime.perception.servo_ptz import ServoPTZ
 
 # ── L2: Signal Detection ──
@@ -241,19 +242,24 @@ class PerceptionRuntime:
         except Exception as e:
             logger.warning("Audio init failed (%s) — voice detection disabled", e)
 
-    def _start_ptz_worker(self) -> bool:
-        """Start servo PTZ (Arduino SG90). Returns whether physical init worked.
+    def _start_ptz_worker(self) -> PtzCapability:
+        """Physical / actuation init: start the PTZ and report what it offers.
 
-        The result is the bootstrap's INITIALIZING input: a camera that cannot
-        be aimed cannot survey anything, and the lifecycle has to know that
-        rather than discover it one timed-out viewpoint at a time.
+        Returns the capability contract, which is the bootstrap's input — both
+        its INITIALIZING signal (a camera that cannot be aimed cannot survey
+        anything, and the lifecycle has to know that rather than discover it one
+        timed-out viewpoint at a time) and the workspace it lays viewpoints
+        across. Producing it here is what keeps the visual layer from having to
+        know which driver is behind it.
         """
         if not self.servo_ptz.start():
             logger.error("Servo PTZ failed to start — continuing without PTZ")
-            return False
-        logger.info("Servo PTZ ready (pan=%d, tilt=%d)",
-                    self.servo_ptz.pan, self.servo_ptz.tilt)
-        return True
+        else:
+            logger.info("Servo PTZ ready (pan=%d, tilt=%d)",
+                        self.servo_ptz.pan, self.servo_ptz.tilt)
+        # Produced either way: an unavailable contract is a fact the bootstrap
+        # needs to be told, not an absence it has to infer.
+        return self.servo_ptz.capability()
 
     # ══════════════════════════════════════════════════
     # Main Loop
@@ -287,8 +293,9 @@ class PerceptionRuntime:
         except AttributeError:
             pass  # Windows doesn't have SIGHUP
 
-        # Init servo PTZ (the result gates the startup survey)
-        ptz_ok = self._start_ptz_worker()
+        # Init servo PTZ. This is the physical/actuation stage, and what it hands
+        # on is the capability contract the visual bootstrap consumes.
+        ptz = self._start_ptz_worker()
         # Init revisit controller + behavioral telemetry
         self.behavior_telemetry = BehavioralTelemetry(
             self.interest_engine, anchor_manager=self.anchor_manager)
@@ -312,10 +319,10 @@ class PerceptionRuntime:
         # tracking/explore cannot fight it for the camera.
         self.bootstrap = EnvironmentBootstrap(
             motion=self.revisit_controller.motion,
-            servo_ptz=self.servo_ptz,
+            capability=ptz,
             anchor_manager=self.anchor_manager,
         )
-        self.bootstrap.start(physical_ok=ptz_ok)
+        self.bootstrap.start(physical_ok=ptz.available)
 
         # Anchors are built organically by the RevisitController's explore mode
         # (first 3 minutes). No separate scanner step — one source of exploration.

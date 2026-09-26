@@ -37,6 +37,29 @@ tracking/explore cannot fight it for the camera and hands back cleanly at READY.
 This is bounded work: `MAX_ATTEMPTS` per viewpoint with a timeout each, so the
 worst case is the 60 s the old fixed window had — as a failure path with a loud
 warning per viewpoint, never a deadlock. The normal path is ~11 s on hardware.
+
+── What it knows about the PTZ, and what it does not ──
+
+    Physical / Actuation Init
+              ↓  capability contract (PtzCapability)
+    this bootstrap
+              ↓  viewpoint generation
+
+Everything this module asks of the PTZ comes through that contract: the
+workspace to lay viewpoints across, whether movement is available at all, and the
+current pose to judge arrival against. It does not import the driver, its
+constants, or its instance state — those encode *why* the range is configured
+the way it is, which is the actuation layer's business.
+
+Two consequences worth stating, because they bound what a survey result means:
+
+  * The workspace is **configured and logical**, not measured travel. Laying six
+    viewpoints across it is a statement about what may be commanded.
+  * Arrival is judged against the **logical pose** too, since there is no
+    position feedback to judge it against. "Arrived and observed" therefore means
+    "the command was carried out as far as the actuation layer can report, and a
+    fresh frame from that direction was captured" — not "the camera was measured
+    to be pointing there".
 """
 import logging
 from dataclasses import dataclass
@@ -46,7 +69,7 @@ from typing import List, Optional, Sequence
 from config import PERCEPTION_FPS
 from runtime.environment.viewpoint import (Viewpoint, ViewSignature,
                                            bootstrap_viewpoints)
-from runtime.perception.servo_ptz import PAN_MAX, PAN_MIN, TILT_MIN
+from runtime.perception.ptz_capability import PtzCapability
 
 logger = logging.getLogger("Env.Bootstrap")
 
@@ -131,19 +154,26 @@ class Coverage:
 class EnvironmentBootstrap:
     """Runs the startup survey, then hands movement ownership back."""
 
-    def __init__(self, motion, servo_ptz, anchor_manager=None,
+    def __init__(self, motion, capability: PtzCapability, anchor_manager=None,
                  viewpoints: Optional[Sequence[Viewpoint]] = None,
                  settle_sec: float = SETTLE_SEC,
                  viewpoint_timeout: float = VIEWPOINT_TIMEOUT_SEC,
                  max_attempts: int = MAX_ATTEMPTS,
                  position_tolerance: float = POSITION_TOLERANCE_DEG):
         self._motion = motion
-        self._servo = servo_ptz
+        self._capability = capability
         self._anchors = anchor_manager
+        # The layout comes from the capability contract, never from the actuator:
+        # the workspace it reports is a configured logical one, so `pan_limits`
+        # and `tilt_limits` describe what may be commanded, not measured travel.
+        # The survey observes one row, at the axis's minimum tilt — for this
+        # mount that is the level horizon (t95).
+        pan_lo, pan_hi = capability.pan_limits
+        tilt_lo, _ = capability.tilt_limits
         self._views: List[ViewpointProgress] = [
             ViewpointProgress(v) for v in (viewpoints if viewpoints is not None
                                            else bootstrap_viewpoints(
-                                               PAN_MIN, PAN_MAX, TILT_MIN, DEFAULT_FOV_H))
+                                               pan_lo, pan_hi, tilt_lo, DEFAULT_FOV_H))
         ]
         self._settle = settle_sec
         self._timeout = viewpoint_timeout
@@ -335,7 +365,17 @@ class EnvironmentBootstrap:
                            [v.pose for v in self._views if v.state is ViewState.FAILED])
 
     def _at_pose(self, vp: ViewpointProgress) -> bool:
-        if self._servo is None:
+        """Has the camera arrived at this viewpoint's pose?
+
+        Judged against the contract's *logical* pose — the angle the actuation
+        layer was commanded — because there is no physical position feedback to
+        judge it against. "Arrived" therefore means "the command was carried out
+        as far as the actuation layer can report", which is the strongest claim
+        this system can make; it must not be restated as a measured arrival.
+        """
+        pose = self._capability.pose
+        if pose is None:
             return False
-        return (abs(self._servo.pan - vp.viewpoint.pan) <= self._tolerance
-                and abs(self._servo.tilt - vp.viewpoint.tilt) <= self._tolerance)
+        pan, tilt = pose
+        return (abs(pan - vp.viewpoint.pan) <= self._tolerance
+                and abs(tilt - vp.viewpoint.tilt) <= self._tolerance)

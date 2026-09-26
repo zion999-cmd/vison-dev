@@ -39,6 +39,8 @@ from typing import Optional
 
 import serial
 
+from runtime.perception.ptz_capability import PtzCapability
+
 logger = logging.getLogger("L1.ServoPTZ")
 
 # Pan angle limits (hardware can do 0-180, but keep margin).
@@ -124,6 +126,21 @@ class ServoPTZ:
         except Exception as e:
             logger.error("ServoPTZ: failed to open %s: %s", self._port, e)
             return False
+
+    def capability(self) -> PtzCapability:
+        """The contract this driver offers the layers above it.
+
+        The driver is the only thing that knows the configured workspace, whether
+        the link is up, and what pose it believes it is at — so it produces the
+        description here rather than letting consumers read its constants or its
+        instance state. Everything it reports is logical; see PtzCapability.
+        """
+        return PtzCapability(
+            available=self._running,
+            pan_limits=(PAN_MIN, PAN_MAX),
+            tilt_limits=(TILT_MIN, TILT_MAX),
+            pose=lambda: (self.pan, self.tilt),
+        )
 
     def stop(self):
         """Close serial connection."""

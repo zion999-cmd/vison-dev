@@ -44,7 +44,7 @@ challenger / SWITCH / RELEASE / Gentle Framing 全部未动），替换掉的只
 
 | 项 | 值 |
 |----|-----|
-| Code regression | **402 passed, 0 failed**（`conda run -n vision-dev python -m pytest -q`） |
+| Code regression | **417 passed, 0 failed**（`conda run -n vision-dev python -m pytest -q`） |
 | Hardware baseline | **PARTIAL**：观测有效性部分仍需复验（Test B 未覆盖 / BI-10、BI-11 已修待复验）；**PTZ 部分 PASSED**（2026-09-24 14:03 实机 A/B 对照，见 BI-14） |
 | 分支 | `fix/frame-diff-and-dead-code`（已推送，upstream = `origin/fix/frame-diff-and-dead-code`；`master` 仍为 `c1fe056`，未 merge） |
 
@@ -62,6 +62,10 @@ challenger / SWITCH / RELEASE / Gentle Framing 全部未动），替换掉的只
 - [x] P0008: Observation Intent Engine（LLM 动态 Mission Role, Persona≠Prompt, Role 可组合化）
 - [x] P0008.1: Commitment / Dwell Policy（HOLD/SWITCH/RELEASE arbiter，Curiosity 与 Commitment 职责分离）— implementation done，**hardware A/B/C validation pending**
 - [x] Baseline Integrity 维护（BI-01~BI-09）：帧所有权、观测有效性契约（OBSERVED / NOT OBSERVED / STALE）、objects 与 anchor_novelty 的 partial-update 语义、离开防抖、reset 语义 — 代码层完成，`281 passed`，**hardware baseline NOT validated**
+- [x] 物理→视觉能力契约（`runtime/perception/ptz_capability.py`）：`PtzCapability` 承载逻辑 workspace / `available` /
+  活逻辑 `pose` / `is_measured = False`，由 `ServoPTZ.capability()` 生产，`EnvironmentBootstrap` 消费。
+  依赖方向变为 `Physical/Actuation Init → 契约 → Visual Bootstrap → 视点生成`；bootstrap 不再 import 驱动常量。
+  **P0008.2 行为与视点布局逐位不变**（10,41,72,103,134,165 — 与 2026-09-26 实机日志一致）。
 - [x] 仓库安全重建：config.py 移出 git（密钥），新增 config.example.py，远端为干净单 commit 历史
 - [x] L6 文字 LLM 迁移到 Hermes 默认 provider（volcengine-plan / ark-code-latest，key 只走环境变量）；删除不可用的 DashScope VLM 后端
 - [x] P0008.2 Visual Environment Bootstrap：显式启动生命周期 + 确定性视点覆盖 + 视觉基线（`runtime/environment/`）—— 代码与测试完成，**待实机验证**

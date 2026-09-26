@@ -4,10 +4,13 @@ Environment — Visual Environment Bootstrap: viewpoints and visual evidence
 Two things a bootstrap viewpoint needs, kept apart from the survey state
 machine that consumes them:
 
-  * where to look — a deterministic layout derived from the PTZ's real travel
-    limits and the camera's horizontal field of view. Not the old
-    `_SWEEP_SEQUENCE` deltas: those were relative turns tuned for a timed
-    sweep, and they do not describe coverage of anything.
+  * where to look — a deterministic layout derived from the PTZ's **configured
+    logical workspace** (as reported by the capability contract) and the
+    camera's horizontal field of view. Not the old `_SWEEP_SEQUENCE` deltas:
+    those were relative turns tuned for a timed sweep, and they do not describe
+    coverage of anything. The workspace is what the runtime may command, not
+    measured travel — the current hardware has no position feedback, so a layout
+    spanning it must not be read as a claim about physical reach.
 
   * what it looked like — the cheapest visual baseline that can support the
     future question "does this view look materially different from the one I

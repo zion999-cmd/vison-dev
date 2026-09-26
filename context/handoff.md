@@ -17,9 +17,9 @@
 | 项 | 值 |
 |----|-----|
 | 分支 | `fix/frame-diff-and-dead-code`（已推送） |
-| HEAD | 见 `git log -1`；P0008.1 冻结点为 `a4f20ff`，其后 `29e477b`（P0008.2），再后为 BI-21 |
+| HEAD | 见 `git log -1`；P0008.1 冻结点为 `a4f20ff`，其后 `29e477b`（P0008.2）、BI-21、能力契约 |
 | 上一提交 | `cf7c36a`（BI-19）、`8f4e49d`（BI-18 崩溃修复）|
-| 全套测试 | **402 passed, 0 failed**（`conda run -n vision-dev python -m pytest -q`）|
+| 全套测试 | **417 passed, 0 failed**（`conda run -n vision-dev python -m pytest -q`）|
 | 相对 master | `master` = `origin/master` = `c1fe056`，未 merge |
 | 本分支 upstream | `origin/fix/frame-diff-and-dead-code`（2026-09-26 起存在） |
 

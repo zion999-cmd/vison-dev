@@ -43,6 +43,12 @@
   - `servo_ptz.moving` = "有命令在途/在队列"，**不是**"舵机在转"；一条指向当前角度的 no-op 命令同样会把它抬起。
 - **对 P0008.2 的含义**：覆盖只能声明"该位姿**被命令过**且取得了一帧新鲜画面"，**不能**声明"相机**被测量到**确实指向该位姿"。`EnvironmentBootstrap._at_pose` 比对的就是这个逻辑位姿，因此它是自洽性检查，不是到达检查。
 - **不可在软件内消除**：没有可读的传感器。要把它变成真值只能加硬件（编码器 / 外部视觉测量），明确不在本批次范围。
+- **代码层如何维持这个语义**：`runtime/perception/ptz_capability.py` 的 `PtzCapability` 是物理层交给上层的**契约**
+  （`ServoPTZ.capability()` 生产）：逻辑 workspace（`pan_limits`/`tilt_limits`）、`available`、以及**活的**逻辑 `pose`；
+  `is_measured = False` 把"这些都不是测量值"写成可被代码检查的一条，而不是只靠注释。
+  依赖方向因此是 `Physical/Actuation Init → PtzCapability → EnvironmentBootstrap → 视点生成`：
+  bootstrap **不**再 import 驱动或其常量（`PAN_MIN`/`PAN_MAX`/`TILT_MIN` 编码的是"为什么是这个范围"= SG90 磨损余量，属于执行层的私事）。
+  注意 `PtzMotion` 仍直接持有那些常量 —— 那是它自己的职责（把 goal 夹到能力边界内，BI-21），与"向视觉层描述 workspace"是两件事。
 
 ---
 

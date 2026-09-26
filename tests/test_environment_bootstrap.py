@@ -20,7 +20,9 @@ sys.path.insert(0, '.')
 from runtime.environment.bootstrap import EnvironmentBootstrap, Lifecycle
 from runtime.environment.viewpoint import Viewpoint, ViewSignature
 from runtime.interest.anchor import AnchorManager
+from runtime.perception.ptz_capability import PtzCapability
 from runtime.perception.ptz_motion import PtzMotion
+from runtime.perception.servo_ptz import PAN_MAX, PAN_MIN, TILT_MAX, TILT_MIN
 
 T0 = 1000.0
 SETTLE = 0.1
@@ -83,11 +85,20 @@ class FakeServo:
 VIEWS = (Viewpoint(0, 10.0, 95.0), Viewpoint(1, 90.0, 95.0), Viewpoint(2, 165.0, 95.0))
 
 
+def capability_for(servo, available=True):
+    """The contract a servo double offers: its configured workspace and a live
+    reader for the pose it believes it is at. Logical, never measured."""
+    return PtzCapability(available=available,
+                         pan_limits=(PAN_MIN, PAN_MAX),
+                         tilt_limits=(TILT_MIN, TILT_MAX),
+                         pose=lambda: (servo.pan, servo.tilt))
+
+
 def build(views=VIEWS, delay=0.0, stuck=False, anchors=True, pan=90, tilt=95, **kw):
     servo = FakeServo(delay=delay, stuck=stuck, pan=pan, tilt=tilt)
     motion = PtzMotion(servo)
     manager = AnchorManager(pan_spacing=20, tilt_spacing=15) if anchors else None
-    boot = EnvironmentBootstrap(motion, servo, anchor_manager=manager,
+    boot = EnvironmentBootstrap(motion, capability_for(servo), anchor_manager=manager,
                                 viewpoints=views, settle_sec=SETTLE,
                                 viewpoint_timeout=TIMEOUT, **kw)
     return boot, servo, motion, manager
