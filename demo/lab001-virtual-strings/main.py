@@ -302,6 +302,12 @@ class VirtualStringsApp:
             self.quit_requested = True
         elif key in (ord("f"), ord("F")):
             self._toggle_fullscreen()
+        elif key in (ord("1"), ord("3"), ord("5")):
+            self.renderer.line_mode = int(chr(key))
+            self.events.event("render/line_mode", mode=self.renderer.line_mode)
+        elif key in (ord("g"), ord("G")):
+            self.renderer.strong_glow = not self.renderer.strong_glow
+            self.events.event("render/glow", strong=self.renderer.strong_glow)
         elif key in (ord("d"), ord("D")):
             # R02 §6 supersedes LAB-001 §8: D is the *debug* overlay (numeric
             # labels, raw/filtered ratios, space, validity, state). The HUD stays

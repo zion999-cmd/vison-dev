@@ -35,16 +35,20 @@ def _features(cfg, ts, ratio, palm=0.10, world=None):
 
 
 # --------------------------------------------------------------- evidence
-def test_evidence_counts_decide_not_a_smoothed_threshold(cfg):
+def test_evidence_fraction_decides_not_a_smoothed_threshold(cfg):
+    """Half the samples being low is not enough: the *fraction* must qualify."""
     det = PinchDetector(cfg.gesture)
-    # 3 of 5 samples below the enter threshold is not enough (4 required)
-    for i, ratio in enumerate([0.10, 0.50, 0.10, 0.50, 0.10, 0.10]):
+    alternating = [0.10, 0.50] * 6
+    for i, ratio in enumerate(alternating):
         m = det.update(_features(cfg, i * DT, ratio))
-        assert m.confirmed is False, f"frame {i}: {m.ratio=} {m.evidence=}"
-    # ... a fourth low sample inside the window finally flips it
-    m = det.update(_features(cfg, 7 * DT, 0.10))
-    assert m.confirmed is True and m.event == "pinch"
-    assert m.evidence == 4 and m.window == 5
+        assert m.confirmed is False, f"sample {i}: ratio={ratio} evidence={m.evidence}/{m.window}"
+    # enough consecutive low samples inside the time window finally flip it
+    event_seen = False
+    for i in range(6):
+        m = det.update(_features(cfg, len(alternating) * DT + i * DT, 0.10))
+        event_seen = event_seen or (m.event == "pinch")
+    assert m.confirmed is True and event_seen
+    assert m.window >= cfg.gesture.enter_min_samples
 
 
 def test_warmup_prevents_instant_pinch(cfg):
@@ -73,9 +77,10 @@ def test_invalid_samples_never_count_as_evidence(cfg):
         m = det.update(bad)
         assert m.valid is False
         assert m.ratio is None  # no stale number presented as live
+        assert m.strength is None  # nor a stale strength
         assert m.confirmed is False
-    # a real pinch afterwards still needs its full evidence window
-    for i, ratio in enumerate([0.10, 0.10, 0.10]):
+    # a real pinch afterwards still needs its own evidence inside the window
+    for i, ratio in enumerate([0.10, 0.10]):
         m = det.update(_features(cfg, 1.0 + i * DT, ratio))
     assert m.confirmed is False
 
@@ -163,3 +168,45 @@ def test_simultaneous_release_and_loss_cancels_instead_of_committing(cfg):
     assert any(e.kind == "create/cancel" and e.detail.get("reason") == "lost" for e in res.events)
     assert rig.engine.pending is None
     assert rig.engine.strings == []
+
+
+def test_confirmation_latency_is_bounded_in_time_not_frames(cfg):
+    """R03 A2: the same gesture must confirm in a similar *time* at any FPS.
+
+    The R02 rule (4 of the last 5 frames) took 133 ms at 30 FPS but 400-500 ms
+    at 10 FPS. The timestamp-aware rule keeps the delay inside the window.
+    """
+    def latency_ms(fps: float) -> float:
+        det = PinchDetector(cfg.gesture)
+        dt = 1.0 / fps
+        t = 0.0
+        for _ in range(int(0.5 * fps)):  # open hand first
+            det.update(_features(cfg, t, 1.0))
+            t += dt
+        onset = t
+        for _ in range(int(2.0 * fps)):
+            m = det.update(_features(cfg, t, 0.10))
+            t += dt
+            if m.confirmed:
+                return (t - dt - onset) * 1000.0
+        return float("inf")
+
+    slow = latency_ms(15.0)
+    fast = latency_ms(30.0)
+    assert fast <= 250.0 and slow <= 400.0
+    # the slower pipeline cannot confirm faster than its own sampling allows,
+    # but it must not scale like the frame-count rule (which doubles)
+    assert slow < 2.5 * fast
+
+
+def test_strength_is_a_bounded_geometric_indicator(cfg):
+    det = PinchDetector(cfg.gesture)
+    open_m = det.update(_features(cfg, 0.0, cfg.gesture.pinch_exit + 0.2))
+    mid_m = det.update(_features(cfg, DT, 0.5 * (cfg.gesture.pinch_enter + cfg.gesture.pinch_exit)))
+    closed_m = det.update(_features(cfg, 2 * DT, cfg.gesture.pinch_enter * 0.5))
+    assert open_m.strength == 0.0
+    assert 0.0 < mid_m.strength < 1.0
+    assert closed_m.strength == 1.0
+    # it is a closeness indicator, not a probability: no certainty claim
+    assert det.strength is not None and 0.0 <= det.strength <= 1.0
+    assert det.strength_smoothed is not None

@@ -89,6 +89,8 @@ class HandInput:
     pinch_space: str = "screen2d"
     evidence: int = 0
     evidence_window: int = 0
+    pinch_strength: float | None = None  # 0..1 geometric closeness (observation only)
+    pinch_strength_smoothed: float | None = None
 
     @property
     def gauge_state(self) -> str:
@@ -401,8 +403,11 @@ class HandMotionTracker:
                 event=None,
                 ratio=None,
                 raw=None,
+                strength=None,
+                strength_smoothed=None,
                 evidence=0,
                 window=0,
+                evidence_age_s=0.0,
                 valid=False,
                 reason=reason,
                 confidence_ok=False,
@@ -414,8 +419,11 @@ class HandMotionTracker:
             event=None,
             ratio=None,  # never show a stale number as live
             raw=measurement.raw,
+            strength=None,
+            strength_smoothed=None,
             evidence=measurement.evidence,
             window=measurement.window,
+            evidence_age_s=measurement.evidence_age_s,
             valid=False,
             reason=reason,
             confidence_ok=False,
@@ -450,6 +458,8 @@ class HandMotionTracker:
             pinch_active=confirmed,
             pinch_event=event,
             pinch_ratio=None if measurement is None else measurement.ratio,
+            pinch_strength=None if measurement is None else measurement.strength,
+            pinch_strength_smoothed=None if measurement is None else measurement.strength_smoothed,
             pinch_center=None if track.pinch_center is None else track.pinch_center.copy(),
             index_tip=pointer.copy(),
             prev_index_tip=None if prev_tip is None else prev_tip.copy(),

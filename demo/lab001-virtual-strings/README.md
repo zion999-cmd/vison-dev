@@ -5,7 +5,8 @@
 双手捏合拉出琴弦、单手拖动端点改长度/音高、任意一只手的食指拨弦发声。
 本实验只验证手部感知与交互闭环，**不包含**脸部/身体感知、LLM、云端推理、三维锚点。
 
-> 任务书：`../LAB-001.md`、`../LAB-001-R02.md`　实验报告：`../LAB-001-REPORT.md`（R02 部分见 §12）
+> 任务书：`../LAB-001.md`、`../LAB-001-R02.md`、`../LAB-001-R04.md`（R04 取代 R03）
+> 实验报告：`../LAB-001-REPORT.md`（R02 见 §12，R04 见 §13）
 
 ---
 
@@ -92,7 +93,9 @@ python -m pytest tests -q             # 78 个自动化测试
 | 键 | 作用 |
 |---|---|
 | F | 全屏切换 |
-| D | 调试层切换（关节编号、相位、原始/滤波比值、测量空间、证据数、valid/reason、速度） |
+| 1 / 3 / 5 | 振动波线模式：单线 / 三线（默认）/ 五线 |
+| G | 强光晕 / 弱光晕切换 |
+| D | 调试层切换（关节编号、相位、`pinch_strength` 与强度条、原始/滤波比值、测量空间、证据数、valid/reason、速度） |
 | H | 手部骨架切换（默认开；关闭后仍显示拇指/食指与指针标记） |
 | C | 清除全部琴弦 + 取消进行中的创建/编辑 |
 | Z | 撤销最近创建且仍存在的琴弦 |
@@ -106,10 +109,17 @@ python -m pytest tests -q             # 78 个自动化测试
 3. **拨弦**：未捏合、未占用的一只手的**食指**从上帧到本帧的移动线段必须**真正穿越**静止的琴弦线段；力度取相对琴弦的法向速度。
 4. 捕获端点优先于创建；本版一次只有一条弦的一个端点被编辑，编辑中的弦不响应拨弦。
 
-捏合判定使用**原始比值的证据计数**，不是阈值+平滑：最近 5 个原始样本里至少 4 个低于
-`pinch_enter` 才算捏合（约 100–130 ms），最近 3 个里至少 2 个高于 `pinch_exit` 才算松开（约 70 ms）。
-中位数只用于屏幕显示。若捏合事件恰好落在几何短暂不可用的那一帧，它会作为**有界意图**
+捏合判定使用**原始比值的证据计数**，窗口是**时间**而非帧数（低帧率不会把延迟拖长）：
+
+* 进入：最近 `enter_window_s=0.20 s` 内 ≥`enter_min_samples=3` 个有效样本，其中 ≥`enter_fraction=0.75`
+  低于 `pinch_enter`；
+* 退出：最近 `exit_window_s=0.10 s` 内 ≥2 个样本，其中 ≥60% 高于 `pinch_exit`；
+* 年龄 > `max_sample_gap_s=0.15 s` 的样本不参与（断点不能提供过期证据）。
+
+`pinch_strength`（0..1 几何接近度 + EMA 平滑）**只用于观测与调试**，不参与创建/释放判定。
+中位数同样只用于显示。若捏合事件恰好落在几何短暂不可用的那一帧，它会作为**有界意图**
 （`pending_timeout_s=0.6`）保留，在下一个可用帧被消费一次；release / 丢失超时 / 身份歧义会取消它。
+拇指-食指之间是**虚线**测量引导线（灰=张开、琥珀=闭合、绿=已判定、无效则不画），与琴弦明显区分。
 
 ## 5. 参数（`config.yaml`）
 
@@ -136,7 +146,13 @@ python -m pytest tests -q             # 78 个自动化测试
 | `strings.freq_k` / `freq_min` / `freq_max` | 80 / 80 / 1200 | `f = clamp(k / L, 80, 1200)`，L 为按画面宽度归一化的欧氏长度：满宽弦 = 80 Hz |
 | `vibration.heavy_amplitude_px` / `light_amplitude_px` | 14 / 4 | 720p 下重拨/轻拨的中段振幅，另受 `≤0.22·弦长` 约束 |
 | `vibration.decay` / `freq_divisor` / `fps_cap_ratio` | 3.2 / 90 / 0.30 | 视觉包络与可视频率：`clamp(f/90, 3, 10) Hz` 且 `≤0.3·FPS`，与音频解耦以防混叠 |
-| `vibration.trails` / `trail_phase_divisor` | 4 / 5 | 余晖条数与相位间隔（按可视周期的 1/5，而非固定毫秒，否则拖影重叠成一条粗线） |
+| `vibration.line_mode` | 3 | 默认三条波线（`1/3/5` 键切换，`live_line_budget` 之外的弦自动降为单线） |
+| `vibration.px_per_cycle` / `cycles_min` / `cycles_max` | 19 / 4 / 26 | 空间密度由屏幕长度推导（300 px 弦 ≈ 16 周期），采样点 ≥6/周期以避免空间混叠 |
+| `vibration.subline_phase_step` | 2.20 rad | 子波线相位差 ≈0.35 个空间周期；1.15 rad 只有 2%，三条线会重叠成一条粗线 |
+| `vibration.carrier2_weight` | 0.42 | 双倍周期副载波 → ECG 式拍频，而不是单正弦摆动 |
+| `vibration.glow_inner_px` / `glow_outer_px` | 4 / 9 | 双层光晕（σ 1.4 / 4.2）；强度预乘进 1/3 分辨率缓冲后饱和相加 |
+| `vibration.glow_strength` / `glow_strength_weak` | 1.15 / 0.55 | `G` 键切换的强/弱光晕档位 |
+| `vibration.trails` / `trail_phase_divisor` | 4 / 5 | 残影条数与相位间隔（按可视周期的 1/5，而非固定毫秒，否则拖影重叠成一条粗线） |
 | `vibration.glow_downscale` | 3 | 光晕缓冲 1/3 分辨率 + 局部模糊（10 条同时振动 224 ms → 12 ms） |
 | `audio.max_voices` | 24 | 有界复音，超出时抢占最旧 voice 并计数 |
 
@@ -185,6 +201,7 @@ scripts/                # 模型下载与三个诊断脚本
 | HUD 显示 `audio SILENT` | 输出设备打不开（该模式会在 events 里记 `audio/unavailable`，**不算音频验证通过**）；检查 `sd.query_devices()`，或用 `audio.device` 指定设备号 |
 | 帧率偏低 | 先看 HUD 的 `infer` 与 `frame` 两个数：推理 ~20 ms、相机读取 ~8 ms、渲染 ~4 ms；瓶颈在推理，`scripts/profile_loop.py` 可复现 |
 | 双手捏合却没创建 | 端点捕获优先：先看 HUD 的 `state` 是否为 EDITING；创建后必须两只手都松开过才会重新武装。捏合有 ~5 帧（约 170 ms）滤波延迟，属抗抖动代价 |
+| 光晕还是不够亮 | 先按 `G` 切强档；再确认 `vibration.glow_*` 未被改动。历史上"完全没有光晕"是 `_mark_dirty` 用了错坐标域导致合成从未执行（已在 R04 修复） |
 | 觉得"没捏住就判成捏住"或反之 | 按 `D` 打开调试层：拇指-食指之间是捏合标尺线，颜色即状态（灰=OPEN、蓝/琥珀=CLOSING/OPENING、绿=PINCHED、红=INVALID），旁边有原始/滤波比值与证据数（如 `4/5`）。跑 `scripts/calibrate_pinch.py` 用你的手重新量；若 3D 空间更好可用 `--space world3d` 对比 |
 | 看不到手指关键点 | 21 个关节点默认全部显示，指尖（4/8/12/16/20）更大；按 H 可切换到完整骨架 |
 | 全屏没生效 | macOS 上 `WINDOW_FULLSCREEN` 会切独立 Space，再按 F 可切回 |

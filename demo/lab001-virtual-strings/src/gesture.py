@@ -117,8 +117,11 @@ class PinchMeasurement:
     event: str | None  # "pinch" | "release" | None
     ratio: float | None  # filtered, display only
     raw: float | None
+    strength: float | None  # 0..1 geometric closeness (display / debug)
+    strength_smoothed: float | None  # low-latency EMA, display only
     evidence: int
     window: int
+    evidence_age_s: float  # age of the oldest sample backing the decision
     valid: bool
     reason: str
     confidence_ok: bool  # current raw geometry supports a pinch
@@ -248,7 +251,10 @@ class PinchDetector:
     phase: PinchPhase = PinchPhase.OPEN
     ratio: float | None = None  # filtered, display only
     raw: float | None = None
-    _samples: deque = field(default=None, repr=False)
+    strength: float | None = None
+    strength_smoothed: float | None = None
+    _samples: deque = field(default=None, repr=False)  # (ts, ratio) pairs
+    _strength_ema: float | None = None
     _last_valid_ts: float | None = None
     _last_release_ts: float | None = None
     _warmup: int = 0
@@ -256,7 +262,28 @@ class PinchDetector:
     _window: int = 0
 
     def __post_init__(self) -> None:
-        self._samples = deque(maxlen=max(self.cfg.enter_window, self.cfg.exit_window, 1))
+        horizon = max(self.cfg.enter_window_s, self.cfg.exit_window_s)
+        # keep enough samples to cover the longer time window at 60 FPS
+        self._samples = deque(maxlen=max(16, int(horizon * 60) + 2))
+
+    # ------------------------------------------------------------ strength
+    def _strength_of(self, raw: float | None) -> float | None:
+        """0..1 geometric closeness, clamped at both ends of the dead band."""
+        if raw is None:
+            return None
+        span = max(1e-6, self.cfg.pinch_exit - self.cfg.pinch_enter)
+        return float(np.clip((self.cfg.pinch_exit - raw) / span, 0.0, 1.0))
+
+    def _update_strength(self, raw: float | None) -> None:
+        self.strength = self._strength_of(raw)
+        if self.strength is None:
+            return
+        alpha = float(np.clip(self.cfg.strength_smoothing, 0.05, 1.0))
+        if self._strength_ema is None:
+            self._strength_ema = self.strength
+        else:
+            self._strength_ema += alpha * (self.strength - self._strength_ema)
+        self.strength_smoothed = float(np.clip(self._strength_ema, 0.0, 1.0))
 
     # ------------------------------------------------------------------ state
     def reset(self, reason: str) -> None:
@@ -270,6 +297,7 @@ class PinchDetector:
         self._warmup = 0
         self._evidence = 0
         self._window = 0
+        self._strength_ema = None
         self.phase = PinchPhase.PINCHED if self.confirmed else PinchPhase.OPEN
 
     def force_release(self, ts: float | None = None) -> None:
@@ -283,6 +311,7 @@ class PinchDetector:
         self._warmup = 0
         self._evidence = 0
         self._window = 0
+        self._strength_ema = None
         self._last_release_ts = ts
         self.phase = PinchPhase.OPEN
 
@@ -298,8 +327,11 @@ class PinchDetector:
                 event=None,
                 ratio=None,  # never present a stale number as live
                 raw=features.ratio,
+                strength=None,
+                strength_smoothed=None,
                 evidence=self._evidence,
                 window=self._window,
+                evidence_age_s=0.0,
                 valid=False,
                 reason=features.reason,
                 confidence_ok=False,
@@ -309,32 +341,41 @@ class PinchDetector:
         self._last_valid_ts = features.ts
         self._warmup += 1
         self.raw = float(features.ratio)
-        self._samples.append(self.raw)
-        self.ratio = float(np.median(self._samples))
+        self._samples.append((features.ts, self.raw))
+        self.ratio = float(np.median([r for _t, r in self._samples]))
+        self._update_strength(self.raw)
 
         cfg = self.cfg
-        enter = list(self._samples)[-max(1, cfg.enter_window):]
-        below = sum(1 for v in enter if v < cfg.pinch_enter)
-        exit_tail = list(self._samples)[-max(1, cfg.exit_window):]
-        above = sum(1 for v in exit_tail if v > cfg.pinch_exit)
+        enter_samples = [
+            (t, r) for t, r in self._samples if features.ts - t <= cfg.enter_window_s
+        ]
+        exit_samples = [
+            (t, r) for t, r in self._samples if features.ts - t <= cfg.exit_window_s
+        ]
+        # a tracking gap must not contribute stale evidence
+        enter_samples = [(t, r) for t, r in enter_samples if features.ts - t <= cfg.max_sample_gap_s]
+        exit_samples = [(t, r) for t, r in exit_samples if features.ts - t <= cfg.max_sample_gap_s]
+
+        below = sum(1 for _t, r in enter_samples if r < cfg.pinch_enter)
+        above = sum(1 for _t, r in exit_samples if r > cfg.pinch_exit)
+        enter_fraction = below / len(enter_samples) if enter_samples else 0.0
+        exit_fraction = above / len(exit_samples) if exit_samples else 0.0
 
         event: str | None = None
-        self._window = len(enter)
+        deciding = exit_samples if self.confirmed else enter_samples
+        self._window = len(deciding)
         self._evidence = above if self.confirmed else below
+        evidence_age = 0.0 if not deciding else features.ts - deciding[0][0]
 
         if self._warmup >= max(1, cfg.warmup_samples):
             if not self.confirmed:
-                if below >= cfg.enter_evidence and len(enter) >= min(cfg.enter_window, cfg.enter_evidence):
+                if len(enter_samples) >= cfg.enter_min_samples and enter_fraction >= cfg.enter_fraction:
                     self.confirmed = True
-                    self._evidence = below
-                    self._window = len(enter)
                     event = "pinch"
             else:
-                if above >= cfg.exit_evidence and len(exit_tail) >= min(cfg.exit_window, cfg.exit_evidence):
+                if len(exit_samples) >= cfg.exit_min_samples and exit_fraction >= cfg.exit_fraction:
                     self.confirmed = False
                     self._last_release_ts = features.ts
-                    self._evidence = above
-                    self._window = len(exit_tail)
                     event = "release"
 
         if self.confirmed:
@@ -358,8 +399,11 @@ class PinchDetector:
             event=event,
             ratio=self.ratio,
             raw=self.raw,
+            strength=self.strength,
+            strength_smoothed=self.strength_smoothed,
             evidence=self._evidence,
             window=self._window,
+            evidence_age_s=round(float(evidence_age), 4),
             valid=True,
             reason="ok",
             confidence_ok=bool(self.confirmed and self.raw <= cfg.pinch_exit),

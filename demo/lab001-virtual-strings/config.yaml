@@ -39,10 +39,16 @@ gesture:
   # The median is kept for display only and never feeds geometry.
   pinch_enter: 0.18
   pinch_exit: 0.32
-  enter_window: 5
-  enter_evidence: 4
-  exit_window: 3
-  exit_evidence: 2
+  # Timestamp-aware evidence: the latency is bounded in TIME, not in frames
+  # (4-of-5 frames was 143 ms at 28 FPS but 400-500 ms at 10 FPS).
+  enter_window_s: 0.20
+  enter_min_samples: 3
+  enter_fraction: 0.75
+  exit_window_s: 0.10
+  exit_min_samples: 2
+  exit_fraction: 0.60
+  max_sample_gap_s: 0.15
+  strength_smoothing: 0.45
   warmup_samples: 2
   pending_timeout_s: 0.6      # an unconsumed pinch intent expires after this
   # -- phases / features ---------------------------------------------------
@@ -106,6 +112,27 @@ vibration:
   harmonics: [3, 7, 11]
   harmonic_weights: [0.34, 0.20, 0.11]
   harmonic_omega_ratios: [0.55, 0.37, 0.28]
+  # dense carrier: fast in SPACE, slow in time (never above the FPS cap)
+  carrier_weight: 1.05
+  carrier2_weight: 0.42          # doubled carrier -> scope-like beats
+  carrier2_phase: 1.7
+  carrier_omega_ratio: 0.45
+  # --- multi-wave modes (R04 §3.3) ---------------------------------------
+  line_mode: 3                   # 1 | 3 | 5  (keys 1/3/5 switch at runtime)
+  live_line_budget: 4            # >N vibrating strings: extras drop to 1 line
+  envelope_power: 1.25           # sin(pi*u)^p
+  px_per_cycle: 19.0             # spatial density from on-screen length
+  cycles_min: 4
+  cycles_max: 26
+  samples_per_cycle: 6           # segments follow the cycle count (no aliasing)
+  max_segments: 220
+  subline_density_step: 0.28
+  subline_phase_step: 2.20       # ~0.35 of a spatial cycle between sub-lines
+  subline_amplitude: [1.0, 0.72, 0.86, 0.58, 0.74]
+  subline_alpha: [1.0, 0.55, 0.68, 0.42, 0.52]
+  subline_glow: [1.0, 0.45, 0.60, 0.32, 0.42]
+  subline_hue_step: 9.0
+  subline_value_scale: [1.0, 0.82, 0.92, 0.74, 0.86]
   # --- luminous layers ----------------------------------------------------
   segments: 56
   trails: 4
@@ -115,10 +142,17 @@ vibration:
   core_thickness: 2
   idle_thickness: 1
   taper_power: 0.55
-  glow_thickness: 9
-  glow_sigma: 5.5
-  glow_downscale: 3              # glow buffer at 1/3 resolution (~9x cheaper blur)
-  glow_strength: 1.15
+  glow_thickness: 9              # outer stroke (full-res px)
+  glow_inner_px: 4.0             # saturated inner halo radius
+  glow_outer_px: 13.0            # soft outer halo radius
+  glow_sigma_inner: 1.4
+  glow_sigma_outer: 4.2
+  glow_gain_inner: 1.0
+  glow_gain_outer: 0.78
+  glow_downscale: 3              # glow buffers at 1/3 resolution (~9x cheaper blur)
+  glow_strength: 1.15            # G toggles strong/weak
+  glow_strength_weak: 0.55
+  contrast_outline: 1            # dark support px each side of the core
   epsilon_px: 0.35
 
 audio:

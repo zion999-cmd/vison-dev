@@ -182,3 +182,102 @@ def test_light_and_heavy_plucks_differ_in_amplitude():
     assert light == pytest.approx(vib_cfg.light_amplitude_px)
     assert heavy == pytest.approx(vib_cfg.heavy_amplitude_px)
     assert heavy > light * 2
+
+
+# ------------------------------------------------------- R04 multi-wave modes
+def _lines(n_lines, t=0.05, cfg=None, freq=300.0, force=1.0):
+    from src.vibration import mode_curves
+
+    vib_cfg = cfg or _cfg()
+    amp = amplitude_px_for_force(force, vib_cfg) / vib_cfg.reference_width_px
+    vib = excite(vib_cfg, None, freq, amp, 0.0, float(np.linalg.norm(P1 - P0)))
+    return mode_curves(vib_cfg, vib, P0, P1, (80, 220, 255), t, n_lines), vib_cfg
+
+
+def test_line_modes_have_the_expected_number_of_lines():
+    for n_lines in (1, 3, 5):
+        lines, _cfg_v = _lines(n_lines)
+        assert len(lines) == n_lines
+    # an unsupported count falls back to a supported one instead of silently
+    # drawing an arbitrary number of lines
+    lines, _ = _lines(4)
+    assert len(lines) in (1, 3, 5)
+
+
+def test_every_sub_line_shares_both_endpoints():
+    for n_lines in (1, 3, 5):
+        lines, _ = _lines(n_lines)
+        for line in lines:
+            assert np.allclose(line.points[0], P0, atol=1e-12)
+            assert np.allclose(line.points[-1], P1, atol=1e-12)
+
+
+def test_sub_lines_differ_in_phase_and_density_but_share_the_envelope():
+    lines, vib_cfg = _lines(3)
+    mids = []
+    common = np.linspace(0, 1, 101)
+    for line in lines:
+        us = np.linspace(0, 1, len(line.points))
+        rest = P0[None, :] + us[:, None] * (P1 - P0)[None, :]
+        offset = line.points - rest
+        # displacement magnitude, resampled to a common grid for comparison
+        mag = np.linalg.norm(offset, axis=1)
+        mids.append(np.interp(common, us, mag))
+    # different waveforms (not three copies)
+    assert not np.allclose(mids[0], mids[1], atol=1e-6)
+    assert not np.allclose(mids[1], mids[2], atol=1e-6)
+    # but all of them are bounded by the same center-weighted envelope
+    amp = amplitude_at(vib_cfg, _vib(vib_cfg), 0.05)
+    for m in mids:
+        assert m.max() <= amp + 1e-9
+        # endpoints zero, middle largest
+        assert m[0] <= 1e-12 and m[-1] <= 1e-12
+        assert m[len(m) // 2] >= m[len(m) // 8] - 1e-9
+
+
+def test_spatial_density_grows_with_cycles_and_avoids_aliasing():
+    from src.vibration import displacement, required_segments
+
+    vib_cfg = _cfg()
+    vib = _vib(vib_cfg)
+    us = np.linspace(0.02, 0.98, 900)
+
+    def extrema(cycles):
+        d = displacement(vib_cfg, vib, us, 0.01, cycles=cycles)
+        dd = np.diff(d)
+        return int(np.sum(np.diff(np.sign(dd)) != 0))
+
+    dense, sparse = extrema(16), extrema(4)
+    assert dense > sparse * 1.8, f"carrier did not densify the trace ({dense} vs {sparse})"
+    # a short string must not ask for more samples than the segment budget allows
+    segs = required_segments(vib_cfg, vib_cfg.cycles_max)
+    assert segs >= vib_cfg.cycles_max * 4
+    assert segs <= vib_cfg.max_segments
+
+
+def test_sub_line_opacity_decreases_from_the_main_line():
+    lines, _ = _lines(5)
+    alphas = [line.alpha for line in lines]
+    assert alphas[0] == max(alphas)
+    assert len(set(alphas)) > 1
+
+
+def test_idle_string_is_a_single_thin_line():
+    from src.vibration import mode_curves
+
+    vib_cfg = _cfg()
+    lines = mode_curves(vib_cfg, None, P0, P1, (80, 220, 255), 5.0, 5)
+    assert len(lines) == 1  # no multi-wave while at rest
+    rest = P0[None, :] + np.linspace(0, 1, len(lines[0].points))[:, None] * (P1 - P0)[None, :]
+    assert np.allclose(lines[0].points, rest)
+
+
+def test_sub_line_colors_stay_near_the_string_color():
+    from src.palette import bgr_to_hue
+
+    base = (80, 220, 255)
+    lines, _ = _lines(5)
+    for line in lines:
+        delta = abs(bgr_to_hue(line.color) - bgr_to_hue(base))
+        delta = min(delta, 360 - delta)
+        assert delta <= 25.0, "sub-line color drifted away from the string's own hue"
