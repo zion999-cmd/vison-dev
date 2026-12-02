@@ -6,3 +6,9 @@ assets/
 __pycache__/
 *.pyc
 config_windowed.yaml
+
+# The visionDev root .gitignore ignores `config.py` (their own secrets file).
+# This lab's src/config.py is the *dataclass schema*, not secrets, and the
+# package cannot import without it. A deeper .gitignore takes precedence, so
+# re-include it explicitly.
+!src/config.py
