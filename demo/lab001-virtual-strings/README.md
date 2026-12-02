@@ -5,7 +5,7 @@
 双手捏合拉出琴弦、单手拖动端点改长度/音高、任意一只手的食指拨弦发声。
 本实验只验证手部感知与交互闭环，**不包含**脸部/身体感知、LLM、云端推理、三维锚点。
 
-> 任务书：`../LAB-001.md`　实验报告：`../LAB-001-REPORT.md`
+> 任务书：`../LAB-001.md`、`../LAB-001-R02.md`　实验报告：`../LAB-001-REPORT.md`（R02 部分见 §12）
 
 ---
 
@@ -78,8 +78,11 @@ python main.py --no-window --seconds 20 --json-out logs/perf.json
 ```bash
 python scripts/verify_audio.py        # 真实音频设备自检（会出声 ~2 秒）
 python scripts/verify_model_image.py  # 用真实手部照片验证模型/左右手语义
-python scripts/verify_model_replay.py # 真实模型驱动的端到端拨弦（回放照片，非真人）
-python scripts/calibrate_pinch.py     # 真人捏合标定：窗口等手出现后 34 秒采完，输出建议阈值
+python scripts/verify_model_replay.py --record /tmp/lm.jsonl  # 真实模型 → 记录 landmark
+python scripts/replay_landmarks.py --recording /tmp/lm.jsonl --seed-string 0.28  # 离线复现
+python scripts/calibrate_pinch.py    # 真人捏合标定（全英文提示，等手出现后自动开始，~60 s）
+python scripts/replay_landmarks.py --synthetic        # 合成回放：生产逻辑的确定性复现
+python scripts/render_fixtures.py --perf              # 合成视觉参考帧 + 渲染耗时
 python scripts/profile_loop.py 150    # 逐阶段耗时分解
 python -m pytest tests -q             # 78 个自动化测试
 ```
@@ -89,8 +92,8 @@ python -m pytest tests -q             # 78 个自动化测试
 | 键 | 作用 |
 |---|---|
 | F | 全屏切换 |
-| D | HUD 切换 |
-| H | 手部骨架切换 |
+| D | 调试层切换（关节编号、相位、原始/滤波比值、测量空间、证据数、valid/reason、速度） |
+| H | 手部骨架切换（默认开；关闭后仍显示拇指/食指与指针标记） |
 | C | 清除全部琴弦 + 取消进行中的创建/编辑 |
 | Z | 撤销最近创建且仍存在的琴弦 |
 | M | 静音/恢复 |
@@ -103,6 +106,11 @@ python -m pytest tests -q             # 78 个自动化测试
 3. **拨弦**：未捏合、未占用的一只手的**食指**从上帧到本帧的移动线段必须**真正穿越**静止的琴弦线段；力度取相对琴弦的法向速度。
 4. 捕获端点优先于创建；本版一次只有一条弦的一个端点被编辑，编辑中的弦不响应拨弦。
 
+捏合判定使用**原始比值的证据计数**，不是阈值+平滑：最近 5 个原始样本里至少 4 个低于
+`pinch_enter` 才算捏合（约 100–130 ms），最近 3 个里至少 2 个高于 `pinch_exit` 才算松开（约 70 ms）。
+中位数只用于屏幕显示。若捏合事件恰好落在几何短暂不可用的那一帧，它会作为**有界意图**
+（`pending_timeout_s=0.6`）保留，在下一个可用帧被消费一次；release / 丢失超时 / 身份歧义会取消它。
+
 ## 5. 参数（`config.yaml`）
 
 所有阈值都集中在 `config.yaml`，代码里没有魔法数字。关键默认值与理由：
@@ -110,7 +118,10 @@ python -m pytest tests -q             # 78 个自动化测试
 | 参数 | 值 | 理由 |
 |---|---|---|
 | `gesture.pinch_enter` / `pinch_exit` | 0.18 / 0.32 | 拇指-食指距离 ÷ 手掌尺度（腕点→中指 MCP）。**原值 0.40/0.62 在真机试用中过松**（指尖还没相触就判定捏合），已按实测收紧：真人标定中真正相触时比值低至 0.136，张开手 ≥0.599 |
-| `gesture.pinch_median_window` | 5 | 原始比值抖动极大（手掌仅 ~40 px 时，指尖 5 px 抖动即让比值跳 ~0.12），进入捏合用 5 帧窗口的 p75（≥4/5 帧低于阈值），退出用最近 3 帧中位数 —— 实测"手指没并拢却判为捏住"就是抖动造的假阳性 |
+| `gesture.enter_window` / `enter_evidence` | 5 / 4 | 进入捏合的证据计数：最近 5 个**原始**样本中 ≥4 个 < `pinch_enter`。原始比值抖动极大（手掌 ~40 px 时指尖 5 px 抖动即让比值跳 ~0.12），因此用计数而不是平滑值 —— "手指没并拢却判为捏住"就是抖动造的假阳性 |
+| `gesture.exit_window` / `exit_evidence` | 3 / 2 | 退出捏合用短窗，松手更快（~70 ms） |
+| `gesture.warmup_samples` | 2 | 手出现后先积累样本，避免首帧就判定 |
+| `gesture.pending_timeout_s` | 0.6 | 未被消费的捏合意图上限，防止"迟到的意图"误触发 |
 | `gesture.pinch_space` | `screen2d` | 测量空间：`screen2d` 用图像距离；`world3d` 用模型的三维度量 landmark（手掌分母是真实长度，不受手指朝向镜头的透视压缩影响）。两者都记录在标定日志里，可按数据切换 |
 | `gesture.min_detection_score` | 0.65 | 实测：一张 0.58 分的低置信度图给出了 0.35 的捏合比值（幻影捏合），因此低分观测一律丢弃 |
 | `gesture.min_separation_for_identity` | 0.03 | 双手靠近到无法相信 handedness 时暂停交互；必须小于 `min_string_len`，否则最短弦创建会被误判成"交叉" |
@@ -121,8 +132,12 @@ python -m pytest tests -q             # 78 个自动化测试
 | `interaction.pluck_speed_floor/ceil` | 0.20 / 3.50 | 法向速度 → 力度 0..1 的映射区间 |
 | `interaction.rearm_distance` / `rearm_time_s` | 0.02 / 0.06 | 拨弦后必须离开琴弦足够远、且过了最短时间才重新武装 |
 | `interaction.max_frame_dt` | 0.20 | 超过此帧间隔不做任何运动积分（不跨越长间隔连线） |
+| `strings.golden_angle` / `color_saturation` / `color_value` | 137.508 / 0.95 / 1.0 | 随机起始色相 + 黄金角步进；前 10 条弦两两色相间隔 >12°、相邻 >60° |
 | `strings.freq_k` / `freq_min` / `freq_max` | 80 / 80 / 1200 | `f = clamp(k / L, 80, 1200)`，L 为按画面宽度归一化的欧氏长度：满宽弦 = 80 Hz |
-| `vibration.decay` / `freq_divisor` | 3.2 / 45 | 视觉包络与视觉频率；视觉频率被钳在 2.5–8 Hz，与音频频率解耦以防显示帧率混叠 |
+| `vibration.heavy_amplitude_px` / `light_amplitude_px` | 14 / 4 | 720p 下重拨/轻拨的中段振幅，另受 `≤0.22·弦长` 约束 |
+| `vibration.decay` / `freq_divisor` / `fps_cap_ratio` | 3.2 / 90 / 0.30 | 视觉包络与可视频率：`clamp(f/90, 3, 10) Hz` 且 `≤0.3·FPS`，与音频解耦以防混叠 |
+| `vibration.trails` / `trail_phase_divisor` | 4 / 5 | 余晖条数与相位间隔（按可视周期的 1/5，而非固定毫秒，否则拖影重叠成一条粗线） |
+| `vibration.glow_downscale` | 3 | 光晕缓冲 1/3 分辨率 + 局部模糊（10 条同时振动 224 ms → 12 ms） |
 | `audio.max_voices` | 24 | 有界复音，超出时抢占最旧 voice 并计数 |
 
 坐标系只有一套：**world unit = 屏幕像素 ÷ 屏幕宽度**（y 预先乘以宽高比），
@@ -170,6 +185,6 @@ scripts/                # 模型下载与三个诊断脚本
 | HUD 显示 `audio SILENT` | 输出设备打不开（该模式会在 events 里记 `audio/unavailable`，**不算音频验证通过**）；检查 `sd.query_devices()`，或用 `audio.device` 指定设备号 |
 | 帧率偏低 | 先看 HUD 的 `infer` 与 `frame` 两个数：推理 ~20 ms、相机读取 ~8 ms、渲染 ~4 ms；瓶颈在推理，`scripts/profile_loop.py` 可复现 |
 | 双手捏合却没创建 | 端点捕获优先：先看 HUD 的 `state` 是否为 EDITING；创建后必须两只手都松开过才会重新武装。捏合有 ~5 帧（约 170 ms）滤波延迟，属抗抖动代价 |
-| 觉得"没捏住就判成捏住"或反之 | 屏幕上拇指-食指尖之间有一条**捏合标尺线**和比值数字：灰色=张开、琥珀=迟滞带内、绿色=已判捏合。比值 < `pinch_enter` 才算捏合，跑 `scripts/calibrate_pinch.py` 按你的手重新定阈值 |
+| 觉得"没捏住就判成捏住"或反之 | 按 `D` 打开调试层：拇指-食指之间是捏合标尺线，颜色即状态（灰=OPEN、蓝/琥珀=CLOSING/OPENING、绿=PINCHED、红=INVALID），旁边有原始/滤波比值与证据数（如 `4/5`）。跑 `scripts/calibrate_pinch.py` 用你的手重新量；若 3D 空间更好可用 `--space world3d` 对比 |
 | 看不到手指关键点 | 21 个关节点默认全部显示，指尖（4/8/12/16/20）更大；按 H 可切换到完整骨架 |
 | 全屏没生效 | macOS 上 `WINDOW_FULLSCREEN` 会切独立 Space，再按 F 可切回 |

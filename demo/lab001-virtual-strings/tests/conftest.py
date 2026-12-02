@@ -121,6 +121,9 @@ def make_hand(
     pinch_active: bool = False,
     pinch_event: str | None = None,
     valid: bool = True,
+    measurement_valid: bool = True,
+    pinch_confident: bool | None = None,
+    pinch_phase: str | None = None,
     lost: bool = False,
     samples: int = 5,
     landmarks=None,
@@ -147,7 +150,10 @@ def make_hand(
         state=HandState.LOST if lost else (HandState.PINCHED if pinch_active else HandState.FREE),
         samples_since_transition=samples,
         landmarks=None if landmarks is None else np.asarray(landmarks, dtype=float),
-        pinch_confident=pinch_active,
+        pinch_confident=pinch_active if pinch_confident is None else pinch_confident,
+        measurement_valid=measurement_valid,
+        pinch_phase=pinch_phase or ("PINCHED" if pinch_active else "OPEN"),
+        pinch_raw=0.2 if pinch_active else 1.0,
     )
 
 
@@ -159,7 +165,7 @@ def add_string(engine: StringEngine, p0, p1, cfg, ts: float = 0.0):
         id=engine._next_id,
         p0=np.asarray(p0, dtype=float),
         p1=np.asarray(p1, dtype=float),
-        color=cfg.strings.palette[0],
+        color=engine._pick_color(),
         created_ts=ts,
     )
     engine._next_id += 1

@@ -106,9 +106,10 @@ def test_key_handlers_clear_and_undo(patched):
     app._handle_key(ord("c"), 4.0)
     assert app.engine.strings == []
     assert app.engine.editing == {} and app.engine.occ == {}
-    hud = app.renderer.show_hud
+    # R02 §6: D is the debug overlay (numbers/ratios/validity), not the HUD toggle
+    debug = app.renderer.show_debug
     app._handle_key(ord("d"), 5.0)
-    assert app.renderer.show_hud is not hud
+    assert app.renderer.show_debug is not debug
     skel = app.renderer.show_skeleton
     app._handle_key(ord("h"), 6.0)
     assert app.renderer.show_skeleton is not skel

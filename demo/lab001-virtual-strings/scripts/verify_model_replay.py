@@ -19,6 +19,7 @@ blur. It does validate the model-output -> velocity -> crossing -> sound path.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -55,6 +56,9 @@ def place(canvas: np.ndarray, photo: np.ndarray, cx: int, cy: int) -> np.ndarray
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     mirror = "--mirror" in argv
+    record_path = None
+    if "--record" in argv:
+        record_path = Path(argv[argv.index("--record") + 1])
     cfg = load_config()
     photo = cv2.imread(str(ROOT / "assets" / "right_hand_palm.png"), cv2.IMREAD_COLOR)
     if photo is None:
@@ -77,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
     STRING_Y = 0.28
     engine.strings.append(
         VString(id=1, p0=np.array([0.25, STRING_Y]), p1=np.array([0.75, STRING_Y]),
-                color=tuple(cfg.strings.palette[0]), created_ts=0.0)
+                color=engine._pick_color(), created_ts=0.0)
     )
     engine._next_id = 2
     print(f"seeded string: 0.25..0.75 at y={STRING_Y}  (f = {engine.strings[0].frequency(cfg):.1f} Hz)")
@@ -85,6 +89,11 @@ def main(argv: list[str] | None = None) -> int:
     blank = np.zeros((CANVAS[1], CANVAS[0], 3), dtype=np.uint8)
     ts = 0.0
     plucks = []
+    record_fh = None
+    if record_path is not None:
+        record_path.parent.mkdir(parents=True, exist_ok=True)
+        record_fh = record_path.open("w", encoding="utf-8")
+        print(f"recording landmark samples -> {record_path}")
     detected = 0
     frames = 0
 
@@ -95,6 +104,27 @@ def main(argv: list[str] | None = None) -> int:
         ts += DT
         frames += 1
         obs = tracker.process(canvas, ts)
+        if record_fh is not None:
+            record_fh.write(
+                json.dumps(
+                    {
+                        "ts": round(ts, 5),
+                        "hands": [
+                            {
+                                "label": o.label,
+                                "handedness_conf": round(float(o.score), 4),
+                                "landmarks": [[round(float(x), 5), round(float(y), 5)]
+                                              for x, y in o.landmarks_norm],
+                                "world": None
+                                if o.world_landmarks is None
+                                else [[round(float(v), 5) for v in row] for row in o.world_landmarks],
+                            }
+                            for o in obs
+                        ],
+                    }
+                )
+                + "\n"
+            )
         if obs:
             detected += 1
         hands = motion.update(obs, ts, DT, ASPECT, editing_hands=engine.active_edits)
@@ -117,11 +147,13 @@ def main(argv: list[str] | None = None) -> int:
                     cv2.putText(vis, f"{hand.hand_id} {hand.state.value}", (px[0] + 12, px[1]),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2, cv2.LINE_AA)
             cv2.line(vis, (int(0.25 * CANVAS[0]), int(STRING_Y * CANVAS[0])),
-                     (int(0.75 * CANVAS[0]), int(STRING_Y * CANVAS[0])), cfg.strings.palette[0], 2)
+                     (int(0.75 * CANVAS[0]), int(STRING_Y * CANVAS[0])), engine.strings[0].color, 2)
             cv2.putText(vis, f"frame {i}  detected={bool(obs)}", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.imwrite(str(ROOT / "logs" / f"replay_{i:03d}.png"), vis)
 
+    if record_fh is not None:
+        record_fh.close()
     tracker.close()
     stats = synth.latency_stats()
     seen = sorted({h.hand_id for h in hands if h.observed})

@@ -2,7 +2,7 @@
 
 **任务书**: [LAB-001.md](LAB-001.md)（Status: Proposed，2026-12-02）
 **实现目录**: `/Users/bx/Workspace/vision-dev/demo/lab001-virtual-strings/`
-**报告日期**: 2026-12-02
+**报告日期**: 2026-12-02（R02 修订：捏合感知 + 视觉反馈，见 §12）
 **结论**: 交互闭环、自动化测试、模型真实性核查、性能与音频链路均已完成实测；
 **真人双手交互验收未执行（NOT RUN）**——本会话无法让真人按提示做握捏/拨弦动作，
 因此 `10.2` 全部条目标记为 NOT RUN，不以单元测试或旁观者的偶发检测冒充通过。
@@ -498,3 +498,180 @@ python scripts/profile_loop.py 150     # 逐阶段耗时
 python main.py --no-window --seconds 20 --json-out logs/perf.json
 python main.py                         # 全屏交互（需真人）
 ```
+
+---
+
+# 12. R02 修订：捏合感知与视觉反馈
+
+**任务书**: [LAB-001-R02.md](LAB-001-R02.md)　**基线**: `10c56f1`（R02 审阅版本）
+**分支**: `lab/lab001-virtual-strings`　**报告日期**: 2026-12-02
+**测试基线**: R02 前 86 passed → R02 后 **115 passed / 0 failed**
+
+## 12.1 R01 遗留项逐条交代
+
+| R01/R02 要求 | 状态 | 证据 |
+|---|---|---|
+| 独立 2D/3D 测量、单位、有效性、历史 | ✅ | `src/gesture.py::extract_features` 每帧同时算 `ratio_2d`/`palm_2d`（屏幕宽度单位，已做宽高比修正）与 `ratio_3d`/`palm_3d`（米），分别记录 |
+| 3D 模式缺世界 landmark 时**不得**静默回退 2D | ✅ | `test_pinch_evidence.py::test_world3d_mode_does_not_fall_back_to_2d`（`reason="no_world"`，`ratio=None`） |
+| 拒绝畸形/非有限几何、手掌尺度过小、过期数据 | ✅ | `test_nonfinite_geometry_is_rejected`、`test_palm_scale_gate_pauses_the_measurement`；`palm_scale_min`(2D) 与 `palm_scale_min_m`(3D) 分别按空间生效 |
+| 区分"已确认捏合 / 本次测量有效 / 允许移动端点" | ✅ | `PinchMeasurement.confirmed` / `.valid`+`.reason` / `.confidence_ok`，`HandInput.gauge_state` 作为对外唯一标签；端点拖动只认 `pinch_confident`（=confirmed 且**原始**比值 ≤ exit） |
+| 无效测量不得移动端点、建弦、触发 release、合成拨弦轨迹 | ✅ | `test_invalid_measurement_never_moves_an_endpoint`；engine 的 capture/create 都要求 `measurement_valid`；`PinchDetector` 在无效帧不追加证据、不产生事件 |
+| 全窗口 warm-up；不连续时重置未完成证据 | ✅ | `warmup_samples=2`；`HandTrack.reset_motion()` 调用 `detector.reset()`（清证据窗，**保留** confirmed 以维持恢复语义）——`test_warmup_prevents_instant_pinch` |
+| 证据计数语义写清（不再声称百分位等于固定样本数） | ✅ | 进入 = 最近 `enter_window=5` 个**原始**样本里 ≥`enter_evidence=4` 个 < `pinch_enter`；退出 = 最近 `exit_window=3` > `exit_evidence=2` 个 > `pinch_exit`。中位数仅用于显示，不参与判定（旧实现的中位数滞后问题因此消失） |
+| 不跨手/跨无效间隙/跨测量空间合并样本 | ✅ | 每只手一个 `PinchDetector`；无效帧不追加；`flow` 只使用当前 `pinch_space` 的比值 |
+| 修复"一帧捏合事件丢失"（过滤状态翻转但原始置信短暂失败） | ✅ | 有界 pending intent（`pending_timeout_s=0.6`，可被消费一次，release/lost>grace/identity 歧义即取消）：`test_pinch_event_is_not_lost_when_geometry_blinks`、`test_pending_intent_expires` |
+| 创建与端点捕获都要求置信 | ✅ | `_can_create` 与捕获分支均检查 `measurement_valid && pinch_confident` |
+| 持续捏住不重复创建；双手需重新武装 | ✅ | 既有 `_armed` 契约保留（`test_release_by_either_hand_commits_exactly_one_string`） |
+| 恢复时已张开 ≠ 观测到的 release；恢复语义保留 | ✅ | `test_recovery_with_open_hand_cancels_without_fake_release`、`test_lost_is_not_a_release` |
+| 恢复首帧延迟/无效样本、release+loss 同时发生的优先级 | ✅ | 新增 `test_simultaneous_release_and_loss_cancels_instead_of_committing`（loss 优先，取消而非提交） |
+| 不跨越不连续合成运动线段 | ✅ | `test_no_cross_loss_pluck_segment`（恢复帧 `prev_index_tip=None`） |
+| 区分 handedness 分类置信度与 landmark 精度 | ✅ | 配置项改名语义 `min_detection_score` 注释为 handedness 置信度；日志/HUD 字段为 `handedness_conf`，**不**当作逐点质量分使用 |
+
+## 12.2 特征候选比较（不是只调阈值）
+
+同一份输入、同一套生产逻辑，只切换特征。合成场景含 OPEN/PINCH/TRANSITION、**手指靠近但不接触**、
+**食指指向镜头（2D 透视压缩）**、**2 帧快速扫过的瞬态**：
+
+```
+$ python scripts/replay_landmarks.py --synthetic                 # A: screen2d（当前生产配置）
+$ python scripts/replay_landmarks.py --synthetic --space world3d  # B: world3d
+$ # C = A + 离线速度门限（只删除确认，不新增）
+```
+
+| 候选 | 样本 | TP | FP | FN | TN | precision | recall | 确认延迟 |
+|---|---|---|---|---|---|---|---|---|
+| A `screen2d` | 194 | 43 | **27** | 2 | 97 | 0.614 | 0.956 | 100 / 33 ms |
+| B `world3d` | 194 | 43 | **0** | 2 | 124 | **1.000** | 0.956 | 100 ms |
+| C `screen2d`+速度门限 | 194 | 31 | 27 | 14 | 97 | 0.534 | 0.689 | — |
+
+结论（**仅限合成数据**）：
+
+* A 的 27 个假阳性全部来自"食指指向镜头"——2D 距离被透视压缩到 0.11，而 3D 比值仍是 0.62；
+* B 在该场景没有假阳性，召回相同，**但这是我在合成数据里亲手构造的失效模式**，
+  不能当作真实世界证据；`world3d` 仍是单目估计，不是接触测量；
+* C 反而更差：2 帧瞬态本来就被 4/5 证据窗挡住（FP 一个没去掉），却削掉了 14 个真阳性 → **不采纳**。
+
+真实数据的判定：**INCONCLUSIVE**（见 12.3）。因此 `pinch_space` 保持 `screen2d`，阈值保持临时值
+（`0.18 / 0.32`），并在配置里注明"等标定数据"。
+
+## 12.3 标定工具（已重写，等待真人）
+
+`scripts/calibrate_pinch.py`：
+
+* **全英文提示**（Hershey 字体不能渲染中文，旧版的中文提示是乱码）；
+* 等到连续 3 帧看到手才开始计时（可无人启动），窗口内有倒计时；
+* 分相标注：`OPEN_HOLD` / `PINCH_HOLD` / `TRANSITION` / `NEGATIVE_NEAR` / `NEGATIVE_POINT` /
+  `NEGATIVE_SIDE` / `VALIDATION`；`VALIDATION` **不参与拟合**，只用于检查冻结后的阈值；
+* 每帧记录：时间戳、标签、手别、handedness 置信度、valid+reason、2D/3D 比值与手掌尺度、
+  拇指/食指关节角、闭合速度、证据数/窗口、相位、confirmed、event，以及 21 点 2D/3D landmark（供离线复现）；
+* 输出：覆盖率、按原因统计的拒绝率、各相分位数与 MAD（相内抖动）、候选 A/B/C 在同一批有效样本上的
+  TP/FP/FN/TN，以及 **SEPARABLE / INCONCLUSIVE** 判决（样本不足或分布重叠即 INCONCLUSIVE，
+  不强推阈值）；
+* 明确声明标签来源是"被提示的姿势"，不是被验证的物理接触。
+
+**状态：NOT RUN**——需要真人。本会话没有在有人配合的情况下跑完整标定（前两次尝试弹出的窗口无人操作，
+仅采到 60 条 `prepare` 相样本，已记录在 `logs/pinch_calib_*.jsonl`）。工具本身已通过语法、
+日志与统计路径的人工检查，但**没有真实标定结论**。
+
+## 12.4 Replay 路径
+
+`scripts/replay_landmarks.py` 用时间戳 landmark 序列驱动**生产**的
+`HandMotionTracker + StringEngine`（无摄像头、无音频）：
+
+```
+$ python scripts/verify_model_replay.py --record /tmp/lm.jsonl   # 真实模型 + 真实手部照片 → 记录
+frames=35 frames_with_hand=33 (94%) plucks=1 ... RESULT: OK
+$ python scripts/replay_landmarks.py --recording /tmp/lm.jsonl --seed-string 0.28
+{samples: 33, valid: 33, coverage: 1.0, strings_created: 0, plucks: 1}
+```
+
+即：真实模型输出的 landmark 被记录后，可以在无摄像头的情况下**逐字复现**拨弦事件
+（同样的 160 Hz / force 0.07）。`python main.py --record-landmarks PATH` 录的是本机摄像头数据，
+只写本地 `logs/`，默认不录、不存视频、不入 Git。
+
+## 12.5 视觉：示波器式振动 + 霓虹分层
+
+模型（`src/vibration.py`）：
+
+```
+d(u,t) = A(t) · sin(πu) · [ w0·cos(ωt+φ0) + Σk wk·sin(2πk·u + rk·ωt + φk) ] / Σw
+A(t)   = A0 · exp(-decay·(t-t0))
+k ∈ {3,7,11}, w = {1.0, 0.34, 0.20, 0.11}, r = {1.0, 0.55, 0.37, 0.28}
+```
+
+* `sin(πu)` 在两端**严格为 0**：核心线、4 条拖影、光晕全部锚在同一对端点上（测试逐层验证）；
+* 分音有界（`|S| ≤ 1`）、基频主导，空间细节来自 k=3/7/11，**时间频率也被限带**（rk<1）；
+* 位移永远沿弦法线（任意角度），没有固定屏幕竖向位移；
+* 重触发**相位连续**：新激励继承上一振荡在 t0 的瞬时相位，改音高也不跳变；
+* 音高 → 可视频率：`clamp(f/90, 3, 10) Hz`，且 `≤ 0.3·实测FPS`（防混叠）；短弦更快；
+* 振幅：轻拨 ~4 px、重拨 ~14 px（720p），并且 `≤ 0.22·弦长`；衰减 3.2/s（0.8–1.2 s 落定）。
+
+渲染分层（`src/renderer.py`）：
+
+| 层 | 实现 |
+|---|---|
+| 空闲 | 1–2 px 饱和细线 + 克制光晕 + 端点圆点，**无任何振荡** |
+| 拨弦 | 亮细核心（沿瞬时波形、两端收窄）+ 4 条相位偏移拖影（透明度递减、按可视周期 1/5 间隔而非固定 12 ms，否则拖影重叠成"香肠"）+ 共享光晕缓冲 |
+| 重拨 | 拖影更多更亮、中央白色高光、光晕更强；轻拨更窄更柔 |
+| 衰减 | 位移、拖影数量与亮度随 `energy` 平滑衰减，回到空闲细线 |
+| 背景可见性 | 核心线下垫 1 px 深色描边，亮背景不会吃掉线条 |
+| 性能 | 光晕缓冲 **1/3 分辨率**、只模糊每根弦的包围盒（>4 根时合并为一次），**不做全帧模糊**；强度预先乘进缓冲后用 `cv2.add` 饱和相加（无浮点转换） |
+
+合成参考帧（`python scripts/render_fixtures.py`）：`logs/fixtures/r02_{idle,light,heavy,decay}.png`
+以及旧观感对照 `r02_legacy_compare.png`。已肉眼检查：细线、中央展宽、两端不动、轻/重拨差异明显。
+
+**渲染耗时（1280×720，本机实测，逐帧均值/p95）**：
+
+| 场景 | R02 前 | R02 后 |
+|---|---|---|
+| 空场景 + HUD | 4.4–5.6 ms | **0.58 ms** |
+| 10 条空闲琴弦 | — | 4.75 ms |
+| 10 条同时振动 | **224 ms**（首个实现） | **12.2 ms** |
+| 10 条同时振动 + HUD | — | 13.2 ms |
+
+提升来自三件事：去掉 `thickness=2` 的 HUD 文字（单行 ~1.2 ms → 0.07 ms，改用半透明底板保证可读）；
+光晕改为 1/3 分辨率 + 局部模糊；拖影点数和段数精简。
+**注意**：这些数字是在本机 load average ≈ 8.8（另一项目的 Docker 虚拟机 175% CPU + 另一个 pytest）
+时测的，绝对值偏保守；同一份代码在空闲机器上应更快。
+
+## 12.6 配色
+
+`src/palette.py`：随机起始色相 + **黄金角 137.5077640°** 步进，S=0.95 / V=1.0，正确转 OpenCV BGR。
+前 10 条弦的最小两两色相间隔 > 12°，相邻间隔 > 60°（测试验证）；色彩在预览→提交→编辑全程不变；
+没有逐帧随机化。可选 `strings.palette` 显式覆盖（默认空）。
+
+## 12.7 手部渲染
+
+* 默认绘制 **MediaPipe 21 点完整骨架**（掌部 + 五指共 20 条连接），细抗锯齿线 + 深色描边、小关节、
+  指尖放大、左右手不同颜色；`H` 切换骨架，关闭后仍保留拇指/食指与食指指针等交互标记；
+* `D` 为**调试层**（R02 §6 覆盖 LAB-001 §8 的"D=HUD"）：显示关节编号、相位、原始/滤波比值、
+  测量空间、证据数、valid+reason、指尖速度、handedness 置信度；
+* 量规颜色即状态：`PINCHED`(绿) / `PINCHED?`(琥珀，已确认但当前几何不支持) / `CLOSING` / `OPENING` /
+  `OPEN`(灰) / `INVALID`(红，附原因) / `LOST`；**无效时不再显示任何陈旧比值**（`ratio=None`）；
+* 丢失的手不绘制骨架（测试用像素计数验证）。
+
+## 12.8 证据与状态
+
+| 项 | 结果 |
+|---|---|
+| 自动化测试 | ✅ **115 passed**（`python -m pytest tests -q`，2.9 s），新增 29 条：证据计数、warmup、无效样本、3D 不回退、pending intent、loss 优先、振动不变量、渲染层、调色板、骨架/量规 |
+| 合成视觉参考帧 | ✅ 已生成并检查（`logs/fixtures/`） |
+| 渲染耗时 before/after | ✅ 见 12.5（附负载说明） |
+| 候选比较（合成） | ✅ 见 12.2（A vs B vs C；结论仅限合成） |
+| 真实模型 → 记录 → replay | ✅ 见 12.4（1 次拨弦复现） |
+| 真人标定 | ❌ **NOT RUN**（工具就绪，需要真人） |
+| 真实数据阈值判定 | ❌ **INCONCLUSIVE**（无数据，保持临时值） |
+| 真人视觉验收（细霓虹线/密集波形/余晖/轻重差异/亮背景可读性） | ❌ **NOT RUN**（合成帧已由实现者检查，不等于真人验收） |
+| 真实摄像头 FPS / 端到端延迟 | ⚠️ 本轮未采信：测量时机器被其他项目占满（load ≈ 8.8），`--no-window` 只有 10–14 FPS、推理 46–85 ms，明显是外部负载所致。R02 前的空闲机器基准为 28 FPS 稳态 / 推理 21 ms（见 §6.1 G 行） |
+| 音频回归 | ✅ 未改动合成器；`test_audio.py` 12 条全绿，`scripts/verify_audio.py` 仍为 device 模式、0 xrun |
+
+## 12.9 遗留问题
+
+1. **捏合空间的选择没有真实数据支撑**：合成数据里 `world3d` 完胜，但需要真人标定确认（工具已就绪，
+   一次 60 秒即可，`python scripts/calibrate_pinch.py`）。
+2. **确认延迟**：4/5 证据窗 ⇒ 大约 100–130 ms 才确认；退出 2/3 ⇒ ~70 ms。真人试用时需确认手感。
+3. **`PINCHED?` 状态**（已确认但原始几何已张开）只在恢复/抖动边缘出现，UI 上是琥珀色；真人试用后
+   可能希望它自动降级为 `OPEN`，需要数据决定。
+4. **10 条同时振动时渲染 12 ms**：正常使用（1–3 条）约 1–3 ms，但极端场景会吃掉 1/3 帧预算。
+5. **本次未做真实摄像头 FPS 复测**：机器被其他项目占满，数据不可信，等空闲时补测。
+6. 光晕层在 1/3 分辨率下非常亮的最大振幅可能出现轻微色带（未在真人背光场景验证）。

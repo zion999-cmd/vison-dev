@@ -18,13 +18,13 @@ def test_pinch_hysteresis(cfg):
     band = 0.5 * (enter + exit_)
     # a ratio inside the hysteresis band must never start a pinch
     rig.hold_hands(6, {"L": {"index": (0.5, 0.5), "ratio": band}})
-    assert rig.motion.tracks["L"].pinch.active is False
+    assert rig.motion.tracks["L"].detector.confirmed is False
     rig.hold_hands(6, {"L": {"index": (0.5, 0.5), "ratio": enter * 0.5}})
-    assert rig.motion.tracks["L"].pinch.active is True
+    assert rig.motion.tracks["L"].detector.confirmed is True
     rig.hold_hands(6, {"L": {"index": (0.5, 0.5), "ratio": band}})
-    assert rig.motion.tracks["L"].pinch.active is True  # still inside the band
+    assert rig.motion.tracks["L"].detector.confirmed is True  # still inside the band
     rig.hold_hands(6, {"L": {"index": (0.5, 0.5), "ratio": exit_ * 1.3}})
-    assert rig.motion.tracks["L"].pinch.active is False
+    assert rig.motion.tracks["L"].detector.confirmed is False
 
 
 def _foreshortened_obs(ratio_2d: float, ratio_3d: float, aspect: float = 720.0 / 1280.0):
@@ -53,26 +53,26 @@ def test_world3d_space_ignores_a_2d_foreshortening_false_pinch(cfg):
     motion_2d = HandMotionTracker(cfg)
     for i in range(8):
         motion_2d.update(obs, i * 0.033, 0.033, aspect)
-    assert motion_2d.tracks["L"].pinch.active is True  # the old behaviour
+    assert motion_2d.tracks["L"].detector.confirmed is True  # the old behaviour
 
     cfg.gesture.pinch_space = "world3d"
     motion_3d = HandMotionTracker(cfg)
     for i in range(8):
         motion_3d.update(obs, i * 0.033, 0.033, aspect)
-    assert motion_3d.tracks["L"].pinch.active is False
-    assert motion_3d.tracks["L"].pinch_ratio_3d > 0.5
+    assert motion_3d.tracks["L"].detector.confirmed is False
+    assert (motion_3d.tracks["L"].features.ratio_3d or 0.0) > 0.5
 
 
 def test_pinch_judgement_pauses_on_invalid_palm_scale(cfg):
     rig = Rig(cfg)
     rig.hold_hands(4, {"L": {"index": (0.5, 0.5), "ratio": 0.2, "palm": 0.01}})
-    assert rig.motion.tracks["L"].pinch.active is False  # palm too small to judge
+    assert rig.motion.tracks["L"].detector.confirmed is False  # palm too small to judge
 
 
 def test_lost_hand_cancels_pending_creation(cfg):
     rig = Rig(cfg)
     hands = {"L": {"index": (0.25, 0.30)}, "R": {"index": (0.75, 0.30)}}
-    rig.hold_hands(3, hands)
+    rig.hold_hands(7, hands)
     assert rig.engine.pending is not None
     rig.hold_hands(30, {"R": {"index": (0.75, 0.30)}})  # L disappears
     assert rig.engine.pending is None
@@ -83,7 +83,7 @@ def test_lost_hand_cancels_pending_creation(cfg):
 def test_recovery_with_open_hand_cancels_without_fake_release(cfg):
     rig = Rig(cfg)
     hands = {"L": {"index": (0.25, 0.30)}, "R": {"index": (0.75, 0.30)}}
-    rig.hold_hands(3, hands)
+    rig.hold_hands(7, hands)
     assert rig.engine.pending is not None
     rig.hold_hands(8, {"R": {"index": (0.75, 0.30)}})  # L lost briefly (< grace)
     assert rig.engine.pending is not None
@@ -100,7 +100,7 @@ def test_recovery_with_open_hand_cancels_without_fake_release(cfg):
 def test_edit_ends_on_loss_keeping_last_valid_position(cfg):
     rig = Rig(cfg)
     string = add_string(rig.engine, (0.30, 0.50), (0.70, 0.50), cfg)
-    rig.hold_hands(3, {"L": {"index": (0.30, 0.50)}})
+    rig.hold_hands(7, {"L": {"index": (0.30, 0.50)}})
     rig.hold_hands(3, {"L": {"index": (0.36, 0.55)}})
     last = string.p0.copy()
     rig.hold_hands(30, {"R": {"index": (0.80, 0.20)}})  # editing hand lost
@@ -157,11 +157,11 @@ def test_close_hands_are_identity_ambiguous(cfg):
 def test_lost_is_not_a_release(cfg):
     rig = Rig(cfg)
     hands = {"L": {"index": (0.25, 0.30)}, "R": {"index": (0.75, 0.30)}}
-    rig.hold_hands(3, hands)
+    rig.hold_hands(7, hands)
     assert rig.engine.pending is not None
     rig.hold_hands(5, {"R": {"index": (0.75, 0.30)}})  # L lost: no release event
     assert "create/commit" not in rig.kinds()
-    assert rig.motion.tracks["L"].pinch_active is True  # pinch state is frozen, not released
+    assert rig.motion.tracks["L"].detector.confirmed is True  # pinch state is frozen, not released
 
 
 def test_samples_since_transition_blocks_immediate_pluck(cfg):
@@ -186,7 +186,7 @@ def test_jittering_ratio_does_not_fake_a_pinch(cfg):
     for i in range(12):
         ratio = 0.9 if i % 2 == 0 else cfg.gesture.pinch_enter * 0.5
         rig.step(hands={"L": {"index": (0.5, 0.5), "ratio": ratio}})
-    assert rig.motion.tracks["L"].pinch.active is False
+    assert rig.motion.tracks["L"].detector.confirmed is False
     assert rig.engine.pending is None
 
 
@@ -196,7 +196,7 @@ def test_two_low_frames_out_of_five_do_not_fake_a_pinch(cfg):
     for _ in range(2):
         rig.step(hands={"L": {"index": (0.5, 0.5), "ratio": cfg.gesture.pinch_enter * 0.5}})
     rig.hold_hands(4, {"L": {"index": (0.5, 0.5), "ratio": 0.9}})
-    assert rig.motion.tracks["L"].pinch.active is False
+    assert rig.motion.tracks["L"].detector.confirmed is False
 
 
 def test_real_pinch_is_still_detected_quickly(cfg):
@@ -205,7 +205,7 @@ def test_real_pinch_is_still_detected_quickly(cfg):
     frames_until_pinch = None
     for i in range(10):
         rig.step(hands={"L": {"index": (0.5, 0.5), "ratio": cfg.gesture.pinch_enter * 0.4}})
-        if rig.motion.tracks["L"].pinch.active:
+        if rig.motion.tracks["L"].detector.confirmed:
             frames_until_pinch = i + 1
             break
     assert frames_until_pinch is not None, "a genuine pinch must register"

@@ -6,13 +6,14 @@ import numpy as np
 import pytest
 
 from conftest import Rig
+from src.palette import saturation_of
 
 FAR_APART = {"L": {"index": (0.30, 0.30)}, "R": {"index": (0.70, 0.30)}}
 
 
 def test_two_hand_pinch_starts_creation(cfg):
     rig = Rig(cfg)
-    rig.hold_hands(2, FAR_APART)  # pinch debounce is 2 frames
+    rig.hold_hands(6, FAR_APART)  # pinch needs 4 of 5 evidence samples
     assert rig.engine.pending is not None
     assert rig.engine.strings == []
     assert rig.kinds().count("create/start") == 1
@@ -23,7 +24,7 @@ def test_two_hand_pinch_starts_creation(cfg):
 
 def test_release_by_either_hand_commits_exactly_one_string(cfg):
     rig = Rig(cfg)
-    rig.hold_hands(2, FAR_APART)
+    rig.hold_hands(6, FAR_APART)
     # both hands still pinched: nothing is committed and never re-created
     rig.hold_hands(10, FAR_APART)
     assert len(rig.engine.strings) == 0
@@ -44,7 +45,7 @@ def test_release_by_either_hand_commits_exactly_one_string(cfg):
 
 def test_release_uses_last_valid_pinch_position(cfg):
     rig = Rig(cfg)
-    rig.hold_hands(2, FAR_APART)
+    rig.hold_hands(6, FAR_APART)
     rig.hold_hands(2, {"L": {"index": (0.35, 0.35)}, "R": {"index": (0.75, 0.35)}})
     # open BOTH hands: the opening motion must not move the endpoints
     release = {"L": {"index": (0.20, 0.20), "ratio": 1.0}, "R": {"index": (0.90, 0.20), "ratio": 1.0}}
@@ -58,7 +59,7 @@ def test_release_uses_last_valid_pinch_position(cfg):
 def test_too_short_string_is_cancelled(cfg):
     rig = Rig(cfg)
     close = {"L": {"index": (0.50, 0.30)}, "R": {"index": (0.54, 0.30)}}
-    rig.hold_hands(3, close)
+    rig.hold_hands(6, close)
     assert rig.engine.pending is not None
     release = {"L": {"index": (0.50, 0.30), "ratio": 1.0}, "R": {"index": (0.54, 0.30), "ratio": 1.0}}
     rig.hold_hands(6, release)
@@ -70,7 +71,7 @@ def test_too_short_string_is_cancelled(cfg):
 def test_arbitrary_angle_and_length(cfg):
     rig = Rig(cfg)
     hands = {"L": {"index": (0.20, 0.20)}, "R": {"index": (0.50, 0.60)}}
-    rig.hold_hands(3, hands)
+    rig.hold_hands(6, hands)
     release = {"L": {"index": (0.20, 0.20), "ratio": 1.0}, "R": {"index": (0.50, 0.60), "ratio": 1.0}}
     rig.hold_hands(6, release)
     assert len(rig.engine.strings) == 1
@@ -82,9 +83,10 @@ def test_arbitrary_angle_and_length(cfg):
 
 def test_color_is_chosen_once_and_kept(cfg):
     rig = Rig(cfg, seed=0)
-    rig.hold_hands(3, FAR_APART)
+    rig.hold_hands(6, FAR_APART)
     color_at_creation = rig.engine.pending.color
-    assert color_at_creation in [tuple(c) for c in cfg.strings.palette]
+    sat, val = saturation_of(color_at_creation)  # golden-angle generator
+    assert sat >= 0.80 and val >= 0.90
     rig.hold_hands(5, {"L": {"index": (0.20, 0.40)}, "R": {"index": (0.80, 0.40)}})
     assert rig.engine.pending.color == color_at_creation  # not re-randomised while dragging
     release = {"L": {"index": (0.20, 0.40), "ratio": 1.0}, "R": {"index": (0.80, 0.40), "ratio": 1.0}}

@@ -1,102 +1,367 @@
-"""Per-hand pinch detection with hysteresis and debounce.
+"""Pinch perception: independent measurements, explicit evidence, named phases.
 
-Pinch distance is normalised by a stable palm scale (wrist -> middle MCP), so it
-is invariant to how far the hand is from the camera. Two thresholds are used
-(enter < exit) so a pinch hovering at the boundary cannot chatter. A pinch
-event is only emitted after ``pinch_debounce_frames`` consecutive valid frames,
-and *no* event is emitted at all while the palm scale is unreliable — the
-judgement pauses instead of guessing.
+Why not a threshold on a smoothed ratio
+---------------------------------------
+The previous build smoothed the raw ratio with a median window and compared the
+median with a threshold. Real measurements showed the raw ratio on this machine
+jumping between ~0.15 and ~1.0 *between frames* (a ~40 px palm plus a few px of
+landmark wobble is already ~0.12 of ratio), so no threshold on a median is
+stable, and the median lag also leaked into endpoint geometry.
 
-There is deliberately no global gesture state here: each hand owns one
-:class:`PinchTracker`.
+R02 asks for evidence-based state, so the decision is now an explicit **count**
+over a short window of *raw* samples:
+
+* enter  : at least ``enter_evidence`` of the last ``enter_window`` raw ratios
+           are below ``pinch_enter``
+* exit   : at least ``exit_evidence`` of the last ``exit_window`` raw ratios are
+           above ``pinch_exit``
+* warm-up: no transition before ``warmup_samples`` valid samples, so a hand that
+           appears already pinched does not fire on the first frame
+* the filtered (median) ratio is kept **for display only** — decisions never use
+  it, so it cannot lag into geometry.
+
+Measurement validity is separate from the confirmation state (R02 §2.2): a
+sample can be invalid (malformed/non-finite geometry, palm too small, 3D mode
+without world landmarks, stale data) while ``confirmed`` stays as it was. Invalid
+samples never enter the evidence windows, never move endpoints and never cause a
+release.
+
+Two measurement spaces are computed on every sample and reported separately:
+
+* ``screen2d`` — thumb/index distance divided by wrist→middle-MCP distance, both
+  in world units (screen pixels / screen width, y already aspect-corrected)
+* ``world3d``  — the same ratio in MediaPipe's metric landmark space (metres)
+
+``world3d`` is a monocular estimate, not measured contact; it is only a candidate
+signal. In ``world3d`` mode a missing world landmark set makes the sample
+*invalid* — there is deliberately no silent fallback to 2D.
 """
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import dataclass, field
+from enum import Enum
 
 import numpy as np
 
 from .config import GestureConfig
-from .collision import distance
+
+THUMB_TIP = 4
+INDEX_TIP = 8
+WRIST = 0
+MIDDLE_MCP = 9
+THUMB_JOINTS = (2, 3, 4)
+INDEX_JOINTS = (5, 6, 7)
+
+PHASE_INVALID = "invalid"
+
+
+class PinchPhase(str, Enum):
+    """Logical phases. PINCHED is a *held pose*, not a continuing motion."""
+
+    INVALID = "invalid"
+    OPEN = "open"
+    CLOSING = "closing"
+    PINCHED = "pinched"
+    OPENING = "opening"
 
 
 @dataclass
-class PinchTracker:
-    """Pinch detection, robust to landmark jitter.
+class PinchFeatures:
+    """All measurable pinch features for one hand on one frame."""
 
-    Raw ``dist(thumb_tip, index_tip) / palm_scale`` is noisy: with a palm scale of
-    ~40 px, a 5 px landmark wobble moves the ratio by ~0.12, which is the same
-    order as the whole pinch range. Real measurements on this machine showed the
-    raw ratio jumping between 0.15 (touching) and 1.0 (open) *within one frame*,
-    so the raw value is median-filtered over ``pinch_median_window`` frames
-    before it is compared with the thresholds. A median (not a mean) keeps the
-    edges of a real pinch/release sharp while removing one-frame spikes.
+    ts: float
+    space: str
+    ratio: float | None
+    palm: float | None
+    ratio_2d: float | None
+    palm_2d: float | None
+    ratio_3d: float | None
+    palm_3d: float | None
+    closing_velocity: float | None  # ratio units / s, negative = closing
+    thumb_angle_deg: float | None
+    index_angle_deg: float | None
+    valid: bool
+    reason: str  # "ok" | "no_world" | "nonfinite" | "palm_too_small" | "no_landmarks"
+
+    def as_log_record(self) -> dict:
+        """JSON-safe record. Missing values stay null — never stale values."""
+        def num(value, nd=4):
+            return None if value is None else round(float(value), nd)
+
+        return {
+            "ts": round(float(self.ts), 4),
+            "space": self.space,
+            "ratio": num(self.ratio),
+            "palm": num(self.palm),
+            "ratio_2d": num(self.ratio_2d),
+            "palm_2d": num(self.palm_2d),
+            "ratio_3d": num(self.ratio_3d),
+            "palm_3d": num(self.palm_3d),
+            "closing_velocity": num(self.closing_velocity),
+            "thumb_angle_deg": num(self.thumb_angle_deg, 2),
+            "index_angle_deg": num(self.index_angle_deg, 2),
+            "valid": bool(self.valid),
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class PinchMeasurement:
+    """Result of feeding one sample into a :class:`PinchDetector`."""
+
+    phase: PinchPhase
+    confirmed: bool
+    event: str | None  # "pinch" | "release" | None
+    ratio: float | None  # filtered, display only
+    raw: float | None
+    evidence: int
+    window: int
+    valid: bool
+    reason: str
+    confidence_ok: bool  # current raw geometry supports a pinch
+    stale_s: float
+
+    @property
+    def state_label(self) -> str:
+        """Explicit gauge state used by the renderer (R02 §6)."""
+        if not self.valid:
+            return "INVALID"
+        if self.confirmed and self.confidence_ok:
+            return "PINCHED"
+        if self.confirmed:
+            return "PINCHED?"
+        if self.phase == PinchPhase.CLOSING:
+            return "CLOSING"
+        if self.phase == PinchPhase.OPENING:
+            return "OPENING"
+        return "OPEN"
+
+
+def _angle_deg(a: np.ndarray, b: np.ndarray) -> float | None:
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if na < 1e-9 or nb < 1e-9:
+        return None
+    cos = float(np.dot(a, b) / (na * nb))
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
+
+def joint_angle(landmarks: np.ndarray, joints: tuple[int, int, int]) -> float | None:
+    """Angle at the middle joint, e.g. thumb IP (2-3-4) or index PIP (5-6-7)."""
+    a, b, c = (np.asarray(landmarks[j], dtype=float) for j in joints)
+    return _angle_deg(a - b, c - b)
+
+
+def extract_features(
+    cfg: GestureConfig,
+    ts: float,
+    screen_landmarks: np.ndarray | None,
+    world_landmarks: np.ndarray | None,
+    previous: PinchFeatures | None = None,
+) -> PinchFeatures:
+    """Compute both measurement spaces, angles and closing velocity.
+
+    ``screen_landmarks`` are world-unit 2D points (screen pixels / screen width,
+    y already multiplied by the aspect ratio), ``world_landmarks`` are the
+    model's metric (metres) estimate or ``None``.
     """
+    ratio_2d = palm_2d = ratio_3d = palm_3d = None
+    thumb_angle = index_angle = None
+    reason = "ok"
+
+    if screen_landmarks is not None:
+        pts = np.asarray(screen_landmarks, dtype=float)
+        if pts.shape[0] >= 21 and np.all(np.isfinite(pts[:, :2])):
+            palm_2d = float(np.linalg.norm(pts[WRIST] - pts[MIDDLE_MCP]))
+            if palm_2d > 1e-9:
+                ratio_2d = float(np.linalg.norm(pts[THUMB_TIP] - pts[INDEX_TIP]) / palm_2d)
+            thumb_angle = joint_angle(pts, THUMB_JOINTS)
+            index_angle = joint_angle(pts, INDEX_JOINTS)
+        else:
+            reason = "nonfinite"
+
+    if world_landmarks is not None:
+        w = np.asarray(world_landmarks, dtype=float)
+        if w.shape[0] >= 21 and np.all(np.isfinite(w[:, :3])):
+            palm_3d = float(np.linalg.norm(w[WRIST] - w[MIDDLE_MCP]))
+            if palm_3d > 1e-9:
+                ratio_3d = float(np.linalg.norm(w[THUMB_TIP] - w[INDEX_TIP]) / palm_3d)
+            if thumb_angle is None:
+                thumb_angle = joint_angle(w, THUMB_JOINTS)
+            if index_angle is None:
+                index_angle = joint_angle(w, INDEX_JOINTS)
+        elif reason == "ok":
+            reason = "nonfinite"
+
+    space = cfg.pinch_space
+    if space == "world3d":
+        if world_landmarks is None:
+            # No silent fallback: in this mode a missing world frame is unusable.
+            return PinchFeatures(ts, space, None, None, ratio_2d, palm_2d, None, None,
+                                 None, thumb_angle, index_angle, False, "no_world")
+        ratio, palm = ratio_3d, palm_3d
+        palm_min = cfg.palm_scale_min_m
+    else:
+        ratio, palm = ratio_2d, palm_2d
+        palm_min = cfg.palm_scale_min
+
+    velocity = None
+    if (
+        previous is not None
+        and previous.ratio is not None
+        and ratio is not None
+        and previous.valid
+        and 0.0 < ts - previous.ts <= cfg.max_feature_gap_s
+    ):
+        velocity = (ratio - previous.ratio) / (ts - previous.ts)
+
+    valid = reason == "ok" and ratio is not None and palm is not None and palm >= palm_min
+    if not valid and reason == "ok":
+        reason = "palm_too_small" if (palm is not None and palm < palm_min) else "no_landmarks"
+
+    return PinchFeatures(
+        ts=ts,
+        space=space,
+        ratio=ratio,
+        palm=palm,
+        ratio_2d=ratio_2d,
+        palm_2d=palm_2d,
+        ratio_3d=ratio_3d,
+        palm_3d=palm_3d,
+        closing_velocity=velocity,
+        thumb_angle_deg=thumb_angle,
+        index_angle_deg=index_angle,
+        valid=valid,
+        reason=reason,
+    )
+
+
+@dataclass
+class PinchDetector:
+    """Per-hand pinch state machine with explicit evidence counting."""
 
     cfg: GestureConfig
-    active: bool = False
-    ratio: float = 1.0
-    raw_ratio: float = 1.0
-    _enter_count: int = 0
-    _exit_count: int = 0
-    _pinched_frames: int = field(default=0, init=False)
-    _history: deque = field(default=None, repr=False)
+    hand_id: str = "?"
+    confirmed: bool = False
+    phase: PinchPhase = PinchPhase.OPEN
+    ratio: float | None = None  # filtered, display only
+    raw: float | None = None
+    _samples: deque = field(default=None, repr=False)
+    _last_valid_ts: float | None = None
+    _last_release_ts: float | None = None
+    _warmup: int = 0
+    _evidence: int = 0
+    _window: int = 0
 
     def __post_init__(self) -> None:
-        self._history = deque(maxlen=max(1, int(self.cfg.pinch_median_window)))
+        self._samples = deque(maxlen=max(self.cfg.enter_window, self.cfg.exit_window, 1))
 
-    def reset_history(self) -> None:
-        """Drop the median window: it described a moment we no longer trust."""
-        self._history.clear()
+    # ------------------------------------------------------------------ state
+    def reset(self, reason: str) -> None:
+        """Drop the evidence window on a discontinuity.
 
-    def update(self, thumb_tip: np.ndarray, index_tip: np.ndarray, palm_scale: float) -> str | None:
-        """Feed one frame; returns ``"pinch"``, ``"release"`` or ``None``."""
-        if palm_scale < self.cfg.palm_scale_min or not np.isfinite(palm_scale):
-            # Unreliable palm scale -> pause judgement, keep the current state.
-            return None
+        ``confirmed`` is intentionally *retained*: the recovery policy needs to
+        know the hand was pinching before tracking dropped, so that a hand that
+        comes back open is cancelled rather than treated as an observed release.
+        """
+        self._samples.clear()
+        self._warmup = 0
+        self._evidence = 0
+        self._window = 0
+        self.phase = PinchPhase.PINCHED if self.confirmed else PinchPhase.OPEN
 
-        self.raw_ratio = distance(thumb_tip, index_tip) / palm_scale
-        self._history.append(self.raw_ratio)
-        self.ratio = float(np.median(self._history))
-        debounce = max(1, int(self.cfg.pinch_debounce_frames))
+    def force_release(self, ts: float | None = None) -> None:
+        """Drop a held pinch *without* reporting an observed release.
 
-        # Entering a pinch needs the window to be *consistently* low: with the
-        # measured jitter, a median alone still fires when the ratio alternates
-        # between "touching" and "open" every other frame. p75 means at least
-        # 4 of the 5 samples must be under the threshold, which is what "the
-        # fingertips are really together" looks like.
-        enter_metric = float(np.percentile(self._history, 75))
-        # Leaving a pinch only looks at the recent tail, so an opening hand is
-        # not held back by the samples from before the release.
-        recent = list(self._history)[-max(1, min(3, len(self._history))):]
-        exit_ratio = float(np.median(recent))
+        Used for the recovery path: a hand that returns already open was never
+        observed opening, so no release event may be synthesised.
+        """
+        self.confirmed = False
+        self._samples.clear()
+        self._warmup = 0
+        self._evidence = 0
+        self._window = 0
+        self._last_release_ts = ts
+        self.phase = PinchPhase.OPEN
 
-        if not self.active:
-            if enter_metric < self.cfg.pinch_enter:
-                self._enter_count += 1
-                if self._enter_count >= debounce:
-                    self.active = True
-                    self._enter_count = 0
-                    self._exit_count = 0
-                    return "pinch"
+    # ----------------------------------------------------------------- update
+    def update(self, features: PinchFeatures) -> PinchMeasurement:
+        if not features.valid:
+            stale = 0.0
+            if self._last_valid_ts is not None:
+                stale = max(0.0, features.ts - self._last_valid_ts)
+            return PinchMeasurement(
+                phase=PinchPhase.INVALID,
+                confirmed=self.confirmed,
+                event=None,
+                ratio=None,  # never present a stale number as live
+                raw=features.ratio,
+                evidence=self._evidence,
+                window=self._window,
+                valid=False,
+                reason=features.reason,
+                confidence_ok=False,
+                stale_s=stale,
+            )
+
+        self._last_valid_ts = features.ts
+        self._warmup += 1
+        self.raw = float(features.ratio)
+        self._samples.append(self.raw)
+        self.ratio = float(np.median(self._samples))
+
+        cfg = self.cfg
+        enter = list(self._samples)[-max(1, cfg.enter_window):]
+        below = sum(1 for v in enter if v < cfg.pinch_enter)
+        exit_tail = list(self._samples)[-max(1, cfg.exit_window):]
+        above = sum(1 for v in exit_tail if v > cfg.pinch_exit)
+
+        event: str | None = None
+        self._window = len(enter)
+        self._evidence = above if self.confirmed else below
+
+        if self._warmup >= max(1, cfg.warmup_samples):
+            if not self.confirmed:
+                if below >= cfg.enter_evidence and len(enter) >= min(cfg.enter_window, cfg.enter_evidence):
+                    self.confirmed = True
+                    self._evidence = below
+                    self._window = len(enter)
+                    event = "pinch"
             else:
-                self._enter_count = 0
+                if above >= cfg.exit_evidence and len(exit_tail) >= min(cfg.exit_window, cfg.exit_evidence):
+                    self.confirmed = False
+                    self._last_release_ts = features.ts
+                    self._evidence = above
+                    self._window = len(exit_tail)
+                    event = "release"
+
+        if self.confirmed:
+            self.phase = PinchPhase.PINCHED
         else:
-            if exit_ratio > self.cfg.pinch_exit:
-                self._exit_count += 1
-                if self._exit_count >= debounce:
-                    self.active = False
-                    self._enter_count = 0
-                    self._exit_count = 0
-                    return "release"
+            velocity = features.closing_velocity
+            opening_recently = (
+                self._last_release_ts is not None
+                and features.ts - self._last_release_ts <= cfg.opening_window_s
+            )
+            if velocity is not None and velocity < 0 and self.raw < cfg.pinch_enter * cfg.closing_ratio_span:
+                self.phase = PinchPhase.CLOSING
+            elif opening_recently:
+                self.phase = PinchPhase.OPENING
             else:
-                self._exit_count = 0
-        return None
+                self.phase = PinchPhase.OPEN
 
-
-def palm_scale(landmarks: np.ndarray, points: tuple[int, int]) -> float:
-    """Distance between two palm landmarks (wrist -> middle MCP by default)."""
-    a, b = int(points[0]), int(points[1])
-    return distance(landmarks[a], landmarks[b])
+        return PinchMeasurement(
+            phase=self.phase,
+            confirmed=self.confirmed,
+            event=event,
+            ratio=self.ratio,
+            raw=self.raw,
+            evidence=self._evidence,
+            window=self._window,
+            valid=True,
+            reason="ok",
+            confidence_ok=bool(self.confirmed and self.raw <= cfg.pinch_exit),
+            stale_s=0.0,
+        )

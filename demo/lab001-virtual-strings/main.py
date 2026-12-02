@@ -58,6 +58,8 @@ class VirtualStringsApp:
         headless: bool = False,
         audio_enabled: bool = True,
         stress_audio_hz: float = 0.0,
+        record_landmarks: str | None = None,
+        debug: bool = False,
     ):
         self.cfg = cfg
         self.headless = headless
@@ -65,6 +67,10 @@ class VirtualStringsApp:
         # exercises the audio path. It is never part of normal operation.
         self.stress_audio_hz = stress_audio_hz
         self._next_stress = 0.0
+        # opt-in local diagnostic recording of raw landmark samples (no video);
+        # it is what scripts/replay_landmarks.py replays, and it stays in logs/.
+        self.record_landmarks = record_landmarks
+        self._record_fh = None
         self.camera = Camera(cfg.camera)
         frame = self.camera.read()
         if frame is None:
@@ -89,10 +95,12 @@ class VirtualStringsApp:
         cfg.audio.enabled = cfg.audio.enabled and audio_enabled
         self.audio = AudioOutput(self.synth, cfg)
         self.renderer = Renderer(cfg, self.transform)
+        self.renderer.show_debug = debug
 
         self.fps_camera = RollingStat()
         self.fps_track = RollingStat()
         self.infer_ms = RollingStat()
+        self.render_ms = RollingStat()
         self.frame_ms = RollingStat()
         self.frames = 0
         self.dropped_frames = 0
@@ -224,8 +232,14 @@ class VirtualStringsApp:
                 "lost": self.motion.lost_events,
                 "identity": self.motion.identity_events,
             }
+            t_render = time.monotonic()
+            stats["render_ms"] = self.render_ms.mean
             canvas = self.renderer.draw(canvas, self.engine, hands, stats, t_frame)
+            self.render_ms.add((time.monotonic() - t_render) * 1000.0)
             self._last_canvas = canvas
+
+            if self.record_landmarks:
+                self._record_frame(t_frame, observations)
 
             if self.synth.voice_steals > self._reported_steals:
                 self.events.event(
@@ -258,6 +272,28 @@ class VirtualStringsApp:
 
         return self._shutdown(pluck_latencies)
 
+    def _record_frame(self, ts: float, observations) -> None:
+        if self._record_fh is None:
+            path = Path(self.record_landmarks)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._record_fh = path.open("w", encoding="utf-8")
+            self.events.event("landmarks/recording", path=str(path))
+        record = {
+            "ts": round(ts - self.started, 5),
+            "hands": [
+                {
+                    "label": obs.label,
+                    "handedness_conf": round(float(obs.score), 4),
+                    "landmarks": [[round(float(x), 5), round(float(y), 5)] for x, y in obs.landmarks_norm],
+                    "world": None
+                    if obs.world_landmarks is None
+                    else [[round(float(v), 5) for v in p] for p in obs.world_landmarks],
+                }
+                for obs in observations
+            ],
+        }
+        self._record_fh.write(json.dumps(record) + "\n")
+
     # ------------------------------------------------------------------- keys
     def _handle_key(self, key: int, ts: float) -> None:
         if key == 255:
@@ -267,7 +303,10 @@ class VirtualStringsApp:
         elif key in (ord("f"), ord("F")):
             self._toggle_fullscreen()
         elif key in (ord("d"), ord("D")):
-            self.renderer.show_hud = not self.renderer.show_hud
+            # R02 §6 supersedes LAB-001 §8: D is the *debug* overlay (numeric
+            # labels, raw/filtered ratios, space, validity, state). The HUD stays
+            # on because it carries the FPS/latency evidence.
+            self.renderer.show_debug = not self.renderer.show_debug
         elif key in (ord("h"), ord("H")):
             self.renderer.show_skeleton = not self.renderer.show_skeleton
         elif key in (ord("c"), ord("C")):
@@ -312,6 +351,8 @@ class VirtualStringsApp:
             "track_fps_recent_mean": round(self.fps_track.mean, 2),
             "infer_ms_mean": round(self.infer_ms.mean, 2),
             "infer_ms_p95": round(self.infer_ms.percentile(95), 2),
+            "render_ms_mean": round(self.render_ms.mean, 2),
+            "render_ms_p95": round(self.render_ms.percentile(95), 2),
             "frame_ms_mean": round(self.frame_ms.mean, 2),
             "frame_ms_p95": round(self.frame_ms.percentile(95), 2),
             "strings_created": self.engine.create_count,
@@ -333,6 +374,9 @@ class VirtualStringsApp:
             "tracker_rejected_low_score": self.tracker.rejected,
             "event_log": str(self.log_path),
         }
+        if self._record_fh is not None:
+            self._record_fh.close()
+            self._record_fh = None
         self.events.event("session/end", **{k: v for k, v in metrics.items() if k != "event_log"})
         self.events.close()
         out = self.cfg.resolve(self.cfg.logging.dir)
@@ -355,6 +399,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-audio", action="store_true", help="disable audio output")
     parser.add_argument("--json-out", default=None, help="write metrics JSON here as well")
     parser.add_argument(
+        "--record-landmarks",
+        default=None,
+        help="diagnostic: write raw landmark samples to this JSONL (local only)",
+    )
+    parser.add_argument("--debug", action="store_true", help="start with the debug overlay")
+    parser.add_argument(
         "--stress-audio",
         type=float,
         default=0.0,
@@ -372,6 +422,8 @@ def main(argv: list[str] | None = None) -> int:
             headless=args.no_window,
             audio_enabled=not args.no_audio,
             stress_audio_hz=args.stress_audio,
+            record_landmarks=args.record_landmarks,
+            debug=args.debug,
         )
     except Exception as exc:  # pragma: no cover - environment dependent
         print(f"[LAB-001] startup failed: {type(exc).__name__}: {exc}", file=sys.stderr)

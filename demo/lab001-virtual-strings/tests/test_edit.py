@@ -7,7 +7,7 @@ import numpy as np
 from conftest import Rig, add_string
 
 
-def _pinch_and_hold(rig: Rig, slot: str, point, frames: int = 3, other=None):
+def _pinch_and_hold(rig: Rig, slot: str, point, frames: int = 7, other=None):
     hands = {slot: {"index": point}}
     if other is not None:
         hands.update(other)
@@ -75,7 +75,7 @@ def test_second_hand_cannot_take_the_same_endpoint(cfg):
 def test_capture_beats_creation_and_is_mutually_exclusive(cfg):
     rig = Rig(cfg)
     string = add_string(rig.engine, (0.30, 0.50), (0.70, 0.50), cfg)
-    rig.hold_hands(3, {"L": {"index": (0.31, 0.50)}, "R": {"index": (0.69, 0.50)}})
+    rig.hold_hands(7, {"L": {"index": (0.31, 0.50)}, "R": {"index": (0.69, 0.50)}})
     assert rig.engine.pending is None  # creation must not start while capturing
     assert len(rig.engine.editing) == 1  # only one edit at a time
     assert rig.engine.editing["L"] == (string.id, 0)
@@ -85,7 +85,7 @@ def test_capture_priority_is_by_distance_then_handedness(cfg):
     rig = Rig(cfg)
     string = add_string(rig.engine, (0.30, 0.50), (0.70, 0.50), cfg)
     # both hands inside the capture radius, L is closer
-    rig.hold_hands(3, {"L": {"index": (0.32, 0.50)}, "R": {"index": (0.66, 0.50)}})
+    rig.hold_hands(7, {"L": {"index": (0.32, 0.50)}, "R": {"index": (0.66, 0.50)}})
     assert rig.engine.editing["L"] == (string.id, 0)
 
 

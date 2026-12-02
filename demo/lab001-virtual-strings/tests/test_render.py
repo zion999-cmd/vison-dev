@@ -8,7 +8,7 @@ from conftest import ASPECT, Rig, add_string, landmarks_for, make_hand
 from src.camera import ViewTransform
 from src.config import load_config
 from src.renderer import Renderer
-from src.vibration import excite
+from src.vibration import curve_points, excite
 
 
 def test_transform_crops_to_display_aspect_and_mirrors():
@@ -41,18 +41,21 @@ def test_renderer_draws_strings_and_keeps_endpoints_fixed(cfg):
     t = ViewTransform.fit((720, 1280, 3), (1280, 720), mirror=True)
     rig = Rig(cfg)
     string = add_string(rig.engine, (0.2, 0.5), (0.8, 0.5), cfg)
-    string.vibration = excite(None, cfg.vibration.max_amplitude, 300.0, 0.0, cfg.vibration)
+    string.vibration = excite(
+        cfg.vibration, None, 300.0, cfg.vibration.heavy_amplitude_px / cfg.vibration.reference_width_px, 0.0,
+        string.length,
+    )
     renderer = Renderer(cfg, t)
     canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
     hands = [make_hand("R", index_tip=(0.4, 0.4))]
     out = renderer.draw(canvas, rig.engine, hands, {"fps_camera": 30.0}, 0.05)
     assert out.shape == canvas.shape
     # the drawn curve is displaced in the middle but pinned at both ends
-    pts = renderer._curve_points(string, 0.05)
-    assert np.allclose(pts[0], string.p0, atol=1e-9)
-    assert np.allclose(pts[-1], string.p1, atol=1e-9)
+    pts = curve_points(cfg.vibration, string.vibration, string.p0, string.p1, 0.05)
+    assert np.allclose(pts[0], string.p0, atol=1e-12)
+    assert np.allclose(pts[-1], string.p1, atol=1e-12)
     assert not np.allclose(pts[len(pts) // 2], [0.5, 0.5], atol=1e-9)
-    assert out.sum() > 0
+    assert int(out.sum()) > 0
 
 
 def test_renderer_toggles(cfg):
@@ -72,9 +75,9 @@ def test_config_loads_all_sections(cfg):
     assert cfg.camera.mirror is True
     assert cfg.gesture.pinch_enter < cfg.gesture.pinch_exit
     assert cfg.strings.freq_min < cfg.strings.freq_max
-    assert len(cfg.strings.palette) >= 6
+    assert cfg.strings.golden_angle > 100.0
+    assert 0.8 <= cfg.strings.color_saturation <= 1.0
     assert cfg.interaction.max_strings >= 10
-    assert isinstance(cfg.strings.palette[0], tuple)
     assert cfg.resolve("models/hand_landmarker.task").name == "hand_landmarker.task"
 
 
