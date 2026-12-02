@@ -1,0 +1,13 @@
+# LAB-001 Virtual Strings — pinned to the versions actually verified on
+# macOS 14.7.6 / Intel x86_64 / CPython 3.12.11.
+#
+# mediapipe 0.10.21 is the LAST release shipping a macOS x86_64 wheel
+# (macosx_11_0_x86_64, cp39-cp312). 0.10.30+ and 1.x ship macOS arm64 only.
+# It also pins numpy<2 and protobuf<5, which is why this lab needs its own
+# Python 3.12 environment and cannot share the vision-dev (py3.13) env.
+mediapipe==0.10.21
+numpy==1.26.4
+opencv-contrib-python==4.11.0.86
+sounddevice==0.5.5
+PyYAML==6.0.3
+pytest==8.4.2

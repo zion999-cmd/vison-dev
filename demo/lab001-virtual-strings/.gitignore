@@ -1,0 +1,8 @@
+# LAB-001: never commit models, logs, environments or downloaded fixtures
+models/
+logs/
+.venv/
+assets/
+__pycache__/
+*.pyc
+config_windowed.yaml

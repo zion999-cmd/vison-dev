@@ -1,0 +1,110 @@
+# LAB-001 Virtual Strings — runtime configuration.
+# All interaction thresholds live here; nothing is hard-coded in the modules.
+# Coordinate convention: "world units" = screen pixels divided by screen WIDTH.
+# A full-width span is 1.0; y grows downward and is pre-multiplied by the aspect
+# ratio, so Euclidean distance in world units == pixel distance / screen width.
+
+camera:
+  index: 0
+  width: 1280
+  height: 720
+  mirror: true          # selfie view; the mirrored frame is what the model sees
+
+display:
+  fullscreen: true
+  target_width: 1280    # windowed size and headless canvas size
+  target_height: 720
+  window_name: "LAB-001 Virtual Strings"
+
+tracker:
+  model_path: "models/hand_landmarker.task"
+  num_hands: 2
+  min_hand_detection_confidence: 0.5
+  min_hand_presence_confidence: 0.5
+  min_tracking_confidence: 0.5
+  # Handedness score below this is treated as "no hand": a 0.58-scoring still
+  # image produced a pinch ratio of 0.35 (i.e. a phantom pinch), so unreliable
+  # observations must not drive interaction.
+  min_detection_score: 0.65
+  delegate: "CPU"       # CPU only: no GPU / no cloud
+  running_mode: "VIDEO" # VIDEO mode with strictly increasing ms timestamps
+
+gesture:
+  pinch_enter: 0.40     # dist(thumb_tip, index_tip) / palm_scale -> pinch
+  pinch_exit: 0.62      # hysteresis: leave pinch only above this
+  pinch_debounce_frames: 2
+  palm_scale_min: 0.03  # palm scale below this is unreliable -> pause judgement
+  max_jump: 0.35        # world-unit gate for cross-frame identity continuity
+  identity_stable_frames: 2
+  lost_after_s: 0.15    # no observation for this long -> LOST
+  grace_s: 0.60         # grace period before pending work is cancelled/released
+  min_separation_for_identity: 0.03  # hands closer than this -> labels untrusted
+                          # (must stay below min_string_len so a short
+                          #  two-hand creation is not mistaken for crossing)
+  palm_scale_points: [0, 9]  # wrist -> middle MCP
+
+interaction:
+  capture_radius: 0.055      # pinch must land within this of an endpoint
+  min_string_len: 0.06       # ~6% of screen width; below this a create is cancelled
+  max_strings: 16            # >= 10 simultaneous strings required by the spec
+  rearm_distance: 0.02       # fingertip must be this far from the string to re-arm
+  rearm_time_s: 0.06         # ... and this much time must pass
+  max_frame_dt: 0.20         # longer frame gap -> no motion integration at all
+  pluck_min_normal_speed: 0.10  # world units/s; below -> treated as near-static
+  pluck_speed_floor: 0.20    # normal speed mapped to force 0
+  pluck_speed_ceil: 3.50     # normal speed mapped to force 1
+  min_length_edit_eps: 0.001 # keep-last-valid tolerance while editing
+
+strings:
+  freq_k: 80.0          # f = clamp(k / L, f_min, f_max); L in world units
+  freq_min: 80.0
+  freq_max: 1200.0
+  random_colors: true
+  palette:              # BGR; visually distinct and bright on camera background
+    - [80, 220, 255]    # amber
+    - [255, 210, 80]    # cyan-blue
+    - [255, 120, 220]   # magenta
+    - [120, 255, 160]   # mint
+    - [255, 160, 120]   # periwinkle
+    - [140, 140, 255]   # coral
+    - [255, 255, 140]   # sky
+    - [200, 130, 255]   # pink
+
+vibration:
+  min_amplitude: 0.010   # world units at force 0
+  max_amplitude: 0.055   # world units at force 1
+  decay: 3.2             # 1/s exponential envelope
+  freq_divisor: 45.0     # visual oscillation = audio_f / divisor (decoupled)
+  freq_vis_min: 2.5
+  freq_vis_max: 8.0
+  segments: 40
+  epsilon: 0.0008        # amplitude below this -> rest
+
+audio:
+  enabled: true
+  sample_rate: 48000
+  blocksize: 512
+  channels: 2
+  max_voices: 24
+  master_volume: 0.65
+  voice_min_gain: 0.12   # force 0
+  voice_max_gain: 0.85   # force 1
+  t60_s: 3.0             # Karplus-Strong decay time
+  excitation: noise      # noise burst fed through a 1-pole lowpass
+  device: null           # null -> system default output
+  silent_if_unavailable: true  # explicit SILENT diagnostic mode, never counted as pass
+
+render:
+  string_thickness: 3
+  glow_thickness: 11
+  glow_alpha: 0.30
+  endpoint_radius: 8
+  fingertip_radius: 5
+  show_hud: true
+  show_skeleton: false
+  hud_scale: 0.5
+
+logging:
+  dir: "logs"
+  events_jsonl: true
+  level: "INFO"
