@@ -79,6 +79,7 @@ python main.py --no-window --seconds 20 --json-out logs/perf.json
 python scripts/verify_audio.py        # 真实音频设备自检（会出声 ~2 秒）
 python scripts/verify_model_image.py  # 用真实手部照片验证模型/左右手语义
 python scripts/verify_model_replay.py # 真实模型驱动的端到端拨弦（回放照片，非真人）
+python scripts/calibrate_pinch.py     # 真人捏合标定：窗口等手出现后 34 秒采完，输出建议阈值
 python scripts/profile_loop.py 150    # 逐阶段耗时分解
 python -m pytest tests -q             # 78 个自动化测试
 ```
@@ -108,7 +109,9 @@ python -m pytest tests -q             # 78 个自动化测试
 
 | 参数 | 值 | 理由 |
 |---|---|---|
-| `gesture.pinch_enter` / `pinch_exit` | 0.40 / 0.62 | 拇指-食指距离 ÷ 手掌尺度（腕点→中指 MCP）；双阈值 + 2 帧去抖，避免临界抖动。两张实拍手部照片（张开手）实测比值 0.79 / 1.39，远在退出阈值之上 |
+| `gesture.pinch_enter` / `pinch_exit` | 0.18 / 0.32 | 拇指-食指距离 ÷ 手掌尺度（腕点→中指 MCP）。**原值 0.40/0.62 在真机试用中过松**（指尖还没相触就判定捏合），已按实测收紧：真人标定中真正相触时比值低至 0.136，张开手 ≥0.599 |
+| `gesture.pinch_median_window` | 5 | 原始比值抖动极大（手掌仅 ~40 px 时，指尖 5 px 抖动即让比值跳 ~0.12），进入捏合用 5 帧窗口的 p75（≥4/5 帧低于阈值），退出用最近 3 帧中位数 —— 实测"手指没并拢却判为捏住"就是抖动造的假阳性 |
+| `gesture.pinch_space` | `screen2d` | 测量空间：`screen2d` 用图像距离；`world3d` 用模型的三维度量 landmark（手掌分母是真实长度，不受手指朝向镜头的透视压缩影响）。两者都记录在标定日志里，可按数据切换 |
 | `gesture.min_detection_score` | 0.65 | 实测：一张 0.58 分的低置信度图给出了 0.35 的捏合比值（幻影捏合），因此低分观测一律丢弃 |
 | `gesture.min_separation_for_identity` | 0.03 | 双手靠近到无法相信 handedness 时暂停交互；必须小于 `min_string_len`，否则最短弦创建会被误判成"交叉" |
 | `gesture.grace_s` | 0.60 | 丢失宽限期，超时后取消创建 / 释放编辑占用 |
@@ -166,5 +169,7 @@ scripts/                # 模型下载与三个诊断脚本
 | `startup failed: camera index 0 could not be opened` | 系统设置 → 隐私与安全性 → 摄像头，给终端/IDE 授权后重启终端 |
 | HUD 显示 `audio SILENT` | 输出设备打不开（该模式会在 events 里记 `audio/unavailable`，**不算音频验证通过**）；检查 `sd.query_devices()`，或用 `audio.device` 指定设备号 |
 | 帧率偏低 | 先看 HUD 的 `infer` 与 `frame` 两个数：推理 ~20 ms、相机读取 ~8 ms、渲染 ~4 ms；瓶颈在推理，`scripts/profile_loop.py` 可复现 |
-| 双手捏合却没创建 | 端点捕获优先：先看 HUD 的 `state` 是否为 EDITING；创建后必须两只手都松开过才会重新武装 |
+| 双手捏合却没创建 | 端点捕获优先：先看 HUD 的 `state` 是否为 EDITING；创建后必须两只手都松开过才会重新武装。捏合有 ~5 帧（约 170 ms）滤波延迟，属抗抖动代价 |
+| 觉得"没捏住就判成捏住"或反之 | 屏幕上拇指-食指尖之间有一条**捏合标尺线**和比值数字：灰色=张开、琥珀=迟滞带内、绿色=已判捏合。比值 < `pinch_enter` 才算捏合，跑 `scripts/calibrate_pinch.py` 按你的手重新定阈值 |
+| 看不到手指关键点 | 21 个关节点默认全部显示，指尖（4/8/12/16/20）更大；按 H 可切换到完整骨架 |
 | 全屏没生效 | macOS 上 `WINDOW_FULLSCREEN` 会切独立 Space，再按 F 可切回 |

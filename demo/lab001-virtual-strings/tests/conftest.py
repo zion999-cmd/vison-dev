@@ -81,8 +81,11 @@ class Rig:
                     spec.get("palm", 0.10),
                     self.aspect,
                 )
+                world = np.column_stack([pts * np.array([1.0, 1.0]) , pts[:, 0] * 0.0])
                 observations.append(
-                    HandObservation(label=LABELS[slot], score=0.95, landmarks_norm=pts)
+                    HandObservation(
+                        label=LABELS[slot], score=0.95, landmarks_norm=pts, world_landmarks=world
+                    )
                 )
         inputs = self.motion.update(
             observations, self.ts, dt, self.aspect, editing_hands=self.engine.active_edits
@@ -120,6 +123,7 @@ def make_hand(
     valid: bool = True,
     lost: bool = False,
     samples: int = 5,
+    landmarks=None,
 ) -> HandInput:
     index = np.asarray(index_tip, dtype=float)
     prev = None if prev_index_tip is None else np.asarray(prev_index_tip, dtype=float)
@@ -142,7 +146,7 @@ def make_hand(
         dt=dt,
         state=HandState.LOST if lost else (HandState.PINCHED if pinch_active else HandState.FREE),
         samples_since_transition=samples,
-        landmarks=None,
+        landmarks=None if landmarks is None else np.asarray(landmarks, dtype=float),
         pinch_confident=pinch_active,
     )
 

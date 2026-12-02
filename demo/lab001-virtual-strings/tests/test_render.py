@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from conftest import Rig, add_string, make_hand
+from conftest import ASPECT, Rig, add_string, landmarks_for, make_hand
 from src.camera import ViewTransform
 from src.config import load_config
 from src.renderer import Renderer
@@ -82,3 +82,37 @@ def test_config_defaults_when_file_missing(tmp_path):
     cfg = load_config(tmp_path / "nope.yaml")
     assert cfg.audio.sample_rate == 48000
     assert cfg.tracker.num_hands == 2
+
+
+def test_all_joints_and_the_pinch_gauge_are_drawn(cfg):
+    """Regression for "only the index tip was marked": every joint + the
+    thumb<->index gauge must be visible without enabling the skeleton."""
+    t = ViewTransform.fit((720, 1280, 3), (1280, 720), mirror=True)
+    renderer = Renderer(cfg, t)
+    renderer.show_hud = False
+    canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    pts = landmarks_for((0.5, 0.30), 0.85, 0.10, ASPECT)  # open hand, ratio 0.85
+    pts[:, 1] *= ASPECT
+    hand = make_hand("R", index_tip=pts[8], landmarks=pts, pinch_active=False)
+
+    out = renderer.draw(canvas, Rig(cfg).engine, [hand], {}, 0.0)
+    for idx in (0, 4, 5, 8, 9, 12, 16, 20):
+        px = renderer._px(pts[idx])
+        assert out[px[1], px[0]].sum() > 0, f"landmark {idx} not drawn"
+    gauge = renderer._px(0.25 * pts[4] + 0.75 * pts[8])
+    assert out[gauge[1], gauge[0]].sum() > 0, "pinch gauge line not drawn"
+
+
+def test_pinch_gauge_colour_follows_the_state(cfg):
+    t = ViewTransform.fit((720, 1280, 3), (1280, 720), mirror=True)
+    renderer = Renderer(cfg, t)
+    renderer.show_hud = False
+    pts = landmarks_for((0.5, 0.30), 0.25, 0.10, ASPECT)  # 32 px apart: midpoint is clear of the rings
+    pts[:, 1] *= ASPECT
+    hand = make_hand("R", index_tip=pts[8], landmarks=pts, pinch_active=True)
+    hand.pinch_confident = True
+    out = renderer.draw(np.zeros((720, 1280, 3), dtype=np.uint8), Rig(cfg).engine, [hand], {}, 0.0)
+    px = renderer._px(0.5 * (pts[4] + pts[8]))
+    b, g, r = (int(v) for v in out[px[1], px[0]])
+    assert g > 150 and r < 120  # green gauge == confidently pinched

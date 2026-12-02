@@ -34,6 +34,7 @@ class HandObservation:
     label: str  # "Left" / "Right" (real hand, given mirrored input)
     score: float
     landmarks_norm: np.ndarray  # (21, 2) in [0, 1] canvas space
+    world_landmarks: np.ndarray | None = None  # (21, 3) metres, model's 3D estimate
 
 
 class HandTracker:
@@ -96,7 +97,14 @@ class HandTracker:
                 self.rejected += 1
                 continue
             pts = np.array([[lm.x, lm.y] for lm in hand], dtype=float)
-            observations.append(HandObservation(label=label, score=score, landmarks_norm=pts))
+            world = None
+            if result.hand_world_landmarks and idx < len(result.hand_world_landmarks):
+                world = np.array(
+                    [[p.x, p.y, p.z] for p in result.hand_world_landmarks[idx]], dtype=float
+                )
+            observations.append(
+                HandObservation(label=label, score=score, landmarks_norm=pts, world_landmarks=world)
+            )
         return observations
 
     def close(self) -> None:

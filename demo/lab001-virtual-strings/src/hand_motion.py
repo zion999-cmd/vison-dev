@@ -81,6 +81,8 @@ class HandTrack:
     pinch_center: np.ndarray | None = None
     pinch_ratio: float = 1.0
     palm_scale: float = 0.0
+    palm_scale_3d: float = 0.0
+    pinch_ratio_3d: float = 1.0
     pinch_active: bool = False
     pinch_event: str | None = None
     pinch_confident: bool = False
@@ -98,6 +100,9 @@ class HandTrack:
         self.velocity = np.zeros(2, dtype=float)
         self.continuity = False
         self.samples_since_transition = 0
+        # The median window describes a previous, possibly different pose; a
+        # stale window would delay (or fake) the next release decision.
+        self.pinch.reset_history()
 
 
 class HandMotionTracker:
@@ -136,6 +141,19 @@ class HandMotionTracker:
         pts = np.array(obs.landmarks_norm, dtype=float, copy=True)
         pts[:, 1] *= aspect
         return pts
+
+    def _pinch_inputs(self, landmarks: np.ndarray, obs, track: HandTrack):
+        """Thumb tip, index tip and palm scale in the configured measurement space."""
+        w = obs.world_landmarks
+        if w is not None:
+            w = np.asarray(w, dtype=float)
+            if track.palm_scale_3d > 1e-6:
+                track.pinch_ratio_3d = float(
+                    np.linalg.norm(w[THUMB_TIP] - w[INDEX_TIP]) / track.palm_scale_3d
+                )
+        if self.cfg.gesture.pinch_space == "world3d" and w is not None and track.palm_scale_3d > 1e-6:
+            return w[THUMB_TIP], w[INDEX_TIP], track.palm_scale_3d
+        return landmarks[THUMB_TIP], landmarks[INDEX_TIP], track.palm_scale
 
     # ---------------------------------------------------------------- update
     def update(
@@ -260,15 +278,19 @@ class HandMotionTracker:
             track.lost_since = None
             track.ever_seen = True
             track.palm_scale = palm_scale(landmarks, self.cfg.gesture.palm_scale_points)
+            track.palm_scale_3d = 0.0
+            if obs.world_landmarks is not None:
+                w = np.asarray(obs.world_landmarks, dtype=float)
+                a, b = self.cfg.gesture.palm_scale_points
+                track.palm_scale_3d = float(np.linalg.norm(w[int(a)] - w[int(b)]))
             track.continuity = continuity
             track.ambiguous = slot in ambiguous_ids
 
             # --- pinch (paused while identity is not trustworthy) ----------
             event = None
             if stable:
-                event = track.pinch.update(
-                    landmarks[THUMB_TIP], landmarks[INDEX_TIP], track.palm_scale
-                )
+                thumb_pt, index_pt, scale = self._pinch_inputs(landmarks, obs, track)
+                event = track.pinch.update(thumb_pt, index_pt, scale)
                 track.pinch_ratio = track.pinch.ratio
                 if track.reopen_pending:
                     track.reopen_pending = False
@@ -287,9 +309,16 @@ class HandMotionTracker:
 
             track.pinch_active = track.pinch.active
             track.pinch_event = event
+            # Deliberately uses the *raw* ratio: the median lags by a few
+            # frames, and dragging an endpoint with a lagging "still pinched"
+            # verdict makes the end jump when the fingers open.
             track.pinch_confident = bool(
-                track.pinch.active and track.pinch_ratio <= self.cfg.gesture.pinch_exit
+                track.pinch.active and track.pinch.raw_ratio <= self.cfg.gesture.pinch_exit
             )
+            if self.cfg.gesture.pinch_space == "world3d":
+                track.pinch_confident = track.pinch_confident and (
+                    track.palm_scale_3d >= self.cfg.gesture.palm_scale_min_m
+                )
             if track.pinch_active:
                 thumb = landmarks[THUMB_TIP]
                 index = landmarks[INDEX_TIP]

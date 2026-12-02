@@ -30,10 +30,22 @@ tracker:
   running_mode: "VIDEO" # VIDEO mode with strictly increasing ms timestamps
 
 gesture:
-  pinch_enter: 0.40     # dist(thumb_tip, index_tip) / palm_scale -> pinch
-  pinch_exit: 0.62      # hysteresis: leave pinch only above this
+  # dist(thumb_tip, index_tip) / palm_scale. 0.40 was far too loose in live use:
+  # the tips were still centimetres apart. Calibrate with
+  # `python scripts/calibrate_pinch.py` and keep exit well below the open-hand value.
+  pinch_enter: 0.18     # only when the tips are essentially touching
+  pinch_exit: 0.32      # hysteresis: leave pinch only above this
   pinch_debounce_frames: 2
-  palm_scale_min: 0.03  # palm scale below this is unreliable -> pause judgement
+  # The raw ratio is very noisy (a 5 px landmark wobble on a ~40 px palm moves it
+  # by ~0.12), so the decision uses a median over this many frames.
+  pinch_median_window: 5
+  # "screen2d" measures the ratio in the image (foreshortening a finger pointing
+  # at the camera collapses it); "world3d" uses the model's metric landmark
+  # estimate, where the palm denominator is a physical length. Both are logged
+  # by scripts/calibrate_pinch.py so the choice is data-driven.
+  pinch_space: "screen2d"
+  palm_scale_min: 0.035  # screen2d gate (screen-width units) -> pause judgement
+  palm_scale_min_m: 0.030  # world3d gate (metres)
   max_jump: 0.35        # world-unit gate for cross-frame identity continuity
   identity_stable_frames: 2
   lost_after_s: 0.15    # no observation for this long -> LOST

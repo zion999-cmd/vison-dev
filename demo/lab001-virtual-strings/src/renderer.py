@@ -21,9 +21,12 @@ from .camera import ViewTransform
 from .collision import unit_normal
 from .config import AppConfig
 from .hand_motion import HandInput, HandState
+from .hand_tracker import INDEX_TIP, THUMB_TIP
 from .string_engine import StringEngine, VString
 
 HAND_COLORS = {"L": (255, 200, 60), "R": (200, 80, 255)}
+FINGERTIPS = (4, 8, 12, 16, 20)
+PALM_JOINTS = (0, 5, 9, 13, 17)
 HAND_SKELETON = [
     (0, 1), (1, 2), (2, 3), (3, 4),
     (0, 5), (5, 6), (6, 7), (7, 8),
@@ -110,11 +113,8 @@ class Renderer:
         # hands
         for hand in hands:
             color = HAND_COLORS.get(hand.hand_id, (255, 255, 255))
-            if self.show_skeleton and hand.landmarks is not None:
-                for a, b in HAND_SKELETON:
-                    cv2.line(out, self._px(hand.landmarks[a]), self._px(hand.landmarks[b]), color, 1, cv2.LINE_AA)
-                for p in hand.landmarks:
-                    cv2.circle(out, self._px(p), 2, color, -1, cv2.LINE_AA)
+            if hand.landmarks is not None and not hand.lost:
+                self._draw_landmarks(out, hand, color)
             if hand.index_tip is not None and not hand.lost:
                 cv2.circle(out, self._px(hand.index_tip), cfg.render.fingertip_radius, color, -1, cv2.LINE_AA)
                 cv2.circle(out, self._px(hand.index_tip), cfg.render.fingertip_radius + 2, (255, 255, 255), 1, cv2.LINE_AA)
@@ -139,6 +139,45 @@ class Renderer:
             self._draw_hud(out, engine, hands, stats)
         return out
 
+    # --------------------------------------------------------------- hands
+    def _draw_landmarks(self, canvas: np.ndarray, hand: HandInput, color) -> None:
+        """All 21 joints are drawn, not just the index tip.
+
+        Fingertips (thumb/index/middle/ring/little) are larger, and the
+        thumb-tip <-> index-tip segment is drawn as the *pinch gauge*: that
+        distance divided by the palm scale is exactly the number the pinch
+        detector uses, so it is shown next to the line. Colour tells the state:
+        grey = apart, amber = inside the hysteresis band, green = pinching.
+        """
+        landmarks = hand.landmarks
+        if self.show_skeleton:
+            for a, b in HAND_SKELETON:
+                cv2.line(canvas, self._px(landmarks[a]), self._px(landmarks[b]), color, 1, cv2.LINE_AA)
+        for idx, point in enumerate(landmarks):
+            px = self._px(point)
+            if idx in FINGERTIPS:
+                cv2.circle(canvas, px, 5, color, -1, cv2.LINE_AA)
+                cv2.circle(canvas, px, 7, (255, 255, 255), 1, cv2.LINE_AA)
+            elif idx in PALM_JOINTS:
+                cv2.circle(canvas, px, 4, color, -1, cv2.LINE_AA)
+            else:
+                cv2.circle(canvas, px, 2, tuple(int(c * 0.8) for c in color), -1, cv2.LINE_AA)
+
+        thumb = landmarks[THUMB_TIP]
+        index = landmarks[INDEX_TIP]
+        if hand.pinch_confident:
+            gauge_color = (60, 255, 60)
+        elif hand.pinch_active:
+            gauge_color = (60, 200, 255)
+        else:
+            gauge_color = (200, 200, 200)
+        cv2.line(canvas, self._px(thumb), self._px(index), gauge_color, 2 if hand.pinch_active else 1, cv2.LINE_AA)
+        mid = 0.5 * (thumb + index)
+        anchor = self._px(mid)
+        text = f"{hand.pinch_ratio:.2f}"
+        cv2.putText(canvas, text, (anchor[0] + 8, anchor[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(canvas, text, (anchor[0] + 8, anchor[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.45, gauge_color, 1, cv2.LINE_AA)
+
     # ------------------------------------------------------------------- hud
     def _draw_hud(self, canvas: np.ndarray, engine: StringEngine, hands: Sequence[HandInput], stats: dict) -> None:
         scale = self.cfg.render.hud_scale
@@ -154,7 +193,7 @@ class Renderer:
         for hand in hands:
             state = "LOST" if hand.lost else hand.state.value
             lines.append(
-                f"{hand.hand_id}: {state:7s} pinch {hand.pinch_ratio:4.2f} "
+                f"{hand.hand_id}: {state:7s} pinch {hand.pinch_ratio:4.2f}<{self.cfg.gesture.pinch_enter:4.2f} "
                 f"{'ON ' if hand.pinch_active else 'off'} "
                 f"tip {np.linalg.norm(hand.velocity):5.2f} u/s "
                 f"{'' if hand.valid else '[paused]'}"
