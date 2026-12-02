@@ -820,7 +820,19 @@ exit : 最近 0.10 s 内 ≥2 个有效样本，且其中 ≥60% 高于 pinch_ex
 | 5 线模式"更炫但仍是一根弦" | ❌ **NOT RUN**（同上） |
 | 音频/创建/编辑/拨弦回归 | ✅ 全部旧测试仍通过；音频合成未改动 |
 
-## 13.9 遗留问题
+## 13.9 仓库修复（影响可运行性）
+
+visionDev 根 `.gitignore` 里有一行 `config.py`（那是他们自己的密钥文件），它同时匹配了
+`demo/lab001-virtual-strings/src/config.py` —— 也就是本实验的 **dataclass 配置 schema**。
+结果：之前三个提交推上去的分支**缺这个文件，`import src.config` 直接失败，clone 下来跑不起来**。
+
+修复：在 `demo/lab001-virtual-strings/.gitignore` 末尾加 `!src/config.py`
+（更深层的 .gitignore 优先级更高），并把文件纳入版本控制。
+
+验证方式：`git archive HEAD demo/lab001-virtual-strings | tar -x -C /tmp/verify_lab`，
+在导出目录里直接跑 `pytest tests -q` → **130 passed**（模型由 `scripts/fetch_model.py` 重新下载）。
+
+## 13.10 遗留问题
 
 1. **`pinch_strength` 目前是纯观测**：可用于未来"连续捏合"交互（例如按强度调节端点吸附半径），
    本轮按 R04 要求没有改判定路径。
