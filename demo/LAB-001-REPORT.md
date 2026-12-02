@@ -442,15 +442,21 @@ RESULT: OK (real model drove a real pluck)
 | 不做 Web 服务 / 数据库 / 账户，不采购硬件 | ✅ 无 |
 | 不无止境优化模型 | ✅ 只测了输入分辨率一项（无收益即停止），瓶颈已记录 |
 
-`git` 状态：
+`git` 记录：
 
-```text
-$ cd /Users/bx/Workspace/vision-dev && git status --short
-?? demo/
-```
+| 项 | 值 |
+|---|---|
+| 远端 | `git@github.com:zion999-cmd/vison-dev.git` |
+| 分支 | `lab/lab001-virtual-strings`（从当时的工作分支 `fix/frame-diff-and-dead-code` 拉出，不影响 `master`） |
+| 提交 | `b62fa72` `feat(lab001): add Virtual Strings hand-perception lab` |
+| 变更 | 33 个文件，+4830 行（全部在 `demo/` 下） |
+| 未提交内容 | `models/hand_landmarker.task`、`logs/`、`assets/`、`.pytest_cache/`（由 `demo/lab001-virtual-strings/.gitignore` 排除；模型用 `scripts/fetch_model.py` 一键重取并校验 SHA-256） |
+| visionDev 主线 | 未改动：该提交只新增 `demo/`，`git diff` 对已跟踪文件为空 |
 
-未执行 `git add` / `commit` / `push`，任务书要求的"记录变更文件与提交 SHA"因此为：
-*未提交*（`demo/` 整体未跟踪，本实验文件清单见 §1）。
+单提交审阅地址：
+`https://github.com/zion999-cmd/vison-dev/commit/b62fa722900921ed9fdd1a7635d668edbee780bc`
+分支：
+`https://github.com/zion999-cmd/vison-dev/tree/lab/lab001-virtual-strings`
 
 ---
 
